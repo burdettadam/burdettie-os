@@ -4,7 +4,7 @@
 
 use burdettie_macho_core::{
     is_fat,
-    mapping::{protection_runs, Extent, Run, Span},
+    mapping::{protection_runs, Extent, Run},
     Error, Image, Universal,
 };
 use core::mem::size_of;
@@ -211,7 +211,7 @@ pub unsafe extern "C" fn bm_inspect_v1(
     };
     let h = image.header();
     let wide = h.reserved.is_some();
-    let header_len = if wide { 32 } else { 28 };
+    let header_len = h.command_offset();
     if n - header_len != h.command_bytes as usize {
         return INVALID;
     }
@@ -221,58 +221,17 @@ pub unsafe extern "C" fn bm_inspect_v1(
     if h.count != 0 && !valid(offsets, capacity) {
         return INVALID;
     }
-    let mut span = Span::default();
-    let mut count = 0;
-    for cmd in image.commands() {
-        let cmd = match cmd {
-            Ok(cmd) => cmd,
-            Err(Error::TruncatedThread) => return SHORT_THREAD,
-            Err(_) => return MALFORMED,
-        };
-        let segment = match cmd.check_loader_record() {
-            Ok(segment) => segment,
-            Err(Error::InvalidPath) => return BAD_PATH,
-            Err(Error::TruncatedThread) => return SHORT_THREAD,
-            Err(Error::InvalidThread) => return BAD_THREAD,
-            Err(Error::TruncatedCommand | Error::InvalidSegment) => return SHORT,
-            Err(_) => return MALFORMED,
-        };
-        if let Some(s) = segment {
-            if s.fileoff
-                .checked_add(s.filesize)
-                .is_none_or(|end| end > slice_size)
-            {
-                return FILE_RANGE;
-            }
-            if !wide && s.vmaddr + s.vmsize > 1u64 << 32 {
-                return ADDRESS_32;
-            }
-            // Debug-only segments may have file bytes but no VM coverage.
-            if s.vmsize == 0 || s.name == b"__PAGEZERO" {
-                continue;
-            }
-            let ex = Extent {
-                address: s.vmaddr,
-                size: s.vmsize,
-                offset: s.fileoff,
-                file_size: s.filesize,
-            };
-            if span.include(ex, slice_size).is_err() {
-                return INVALID;
-            }
-            count += 1;
-            if count > LIMIT {
-                return CAPACITY;
-            }
-        }
-    }
-    let (base, span) = if count == 0 {
-        (0, 0)
-    } else {
-        let Ok(range) = span.reservation(alignment) else {
-            return INVALID;
-        };
-        (range.start, range.end - range.start)
+    let range = match image.loader_span(slice_size, alignment, LIMIT) {
+        Ok(range) => range,
+        Err(Error::InvalidPath) => return BAD_PATH,
+        Err(Error::TruncatedThread) => return SHORT_THREAD,
+        Err(Error::InvalidThread) => return BAD_THREAD,
+        Err(Error::TruncatedCommand | Error::InvalidSegment) => return SHORT,
+        Err(Error::FileRange) => return FILE_RANGE,
+        Err(Error::Address32) => return ADDRESS_32,
+        Err(Error::TooManySegments) => return CAPACITY,
+        Err(Error::InvalidLayout) => return INVALID,
+        Err(_) => return MALFORMED,
     };
     // Publish only after validating the entire immutable command area.
     for (i, cmd) in image.commands().enumerate() {
@@ -287,8 +246,8 @@ pub unsafe extern "C" fn bm_inspect_v1(
     // SAFETY: out points to one checked, exclusive record.
     unsafe {
         out.write(Info {
-            base,
-            span,
+            base: range.start,
+            span: range.end - range.start,
             cpu: h.cpu,
             subtype: h.subtype,
             width: if wide { 64 } else { 32 },
@@ -396,3 +355,6 @@ pub unsafe extern "C" fn bm_protections_v1(
     unsafe { written.write(used) }
     OK
 }
+
+#[cfg(test)]
+mod tests;

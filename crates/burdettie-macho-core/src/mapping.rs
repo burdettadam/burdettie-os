@@ -16,15 +16,19 @@ pub struct Extent {
     pub file_size: u64,
 }
 impl Extent {
+    pub(crate) fn check_file_range(self, image_size: u64) -> Result<(), Error> {
+        if self.offset > image_size || self.file_size > image_size - self.offset {
+            return Err(Error::FileRange);
+        }
+        Ok(())
+    }
+
     pub fn validate(self, image_size: u64) -> Result<u64, Error> {
-        if self.file_size > self.size
-            || (self.file_size != 0
-                && self
-                    .offset
-                    .checked_add(self.file_size)
-                    .is_none_or(|end| end > image_size))
-        {
+        if self.file_size > self.size {
             return Err(Error::InvalidLayout);
+        }
+        if self.file_size != 0 {
+            self.check_file_range(image_size)?;
         }
         self.address
             .checked_add(self.size)

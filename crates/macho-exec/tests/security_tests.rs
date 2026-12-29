@@ -7,7 +7,7 @@ use macho_exec::{checked_entry, MappedImage};
 use macho_map::MappingPlan;
 use macho_parse::parse;
 
-use common::{default_mapper, default_unwind, fixtures_dir, read_fixture};
+use common::{default_mapper, default_unwind, fixtures_dir, native_fixture, read_fixture};
 
 // ── Security-gated execution tests ─────────────────────────────────
 
@@ -15,7 +15,7 @@ use common::{default_mapper, default_unwind, fixtures_dir, read_fixture};
 fn security_checked_entry_permissive() {
     use trust_policy::TrustPolicy;
 
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = native_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -42,7 +42,7 @@ fn security_checked_entry_permissive() {
 fn security_checked_entry_apple_default() {
     use trust_policy::TrustPolicy;
 
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = native_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();

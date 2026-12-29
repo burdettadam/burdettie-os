@@ -7,13 +7,13 @@ use macho_exec::{apply_chained_fixups, call_constructors, call_entry, ImageRegis
 use macho_map::MappingPlan;
 use macho_parse::parse;
 
-use common::{default_mapper, default_stub_resolver, default_unwind, read_fixture};
+use common::{default_mapper, default_stub_resolver, default_unwind, native_fixture, read_fixture};
 
 // ── Constructor execution tests ────────────────────────────────────
 
 #[test]
 fn controlled_entry_constructor_test() {
-    let Some(data) = read_fixture("constructor_test/app") else {
+    let Some(data) = native_fixture("constructor_test/app") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -56,13 +56,13 @@ fn controlled_entry_constructor_test() {
 #[test]
 fn multi_image_dylib_chain() {
     // Load order: bottom-up (libchainb → libchaina → app)
-    let Some(data_b) = read_fixture("dylib_chain/libchainb.dylib") else {
+    let Some(data_b) = native_fixture("dylib_chain/libchainb.dylib") else {
         return;
     };
-    let Some(data_a) = read_fixture("dylib_chain/libchaina.dylib") else {
+    let Some(data_a) = native_fixture("dylib_chain/libchaina.dylib") else {
         return;
     };
-    let Some(data_app) = read_fixture("dylib_chain/app") else {
+    let Some(data_app) = native_fixture("dylib_chain/app") else {
         return;
     };
 
@@ -156,7 +156,7 @@ fn weak_import_null_fill_absent_dylib() {
     // Load only the main binary — do NOT load liboptional.dylib.
     // The weak import _optional_greet should be null-filled,
     // and the binary's if(optional_greet) check should take the else branch.
-    let Some(data) = read_fixture("weak_dylib/app") else {
+    let Some(data) = native_fixture("weak_dylib/app") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -189,10 +189,10 @@ fn weak_import_null_fill_absent_dylib() {
 fn weak_import_resolved_when_dylib_present() {
     // Load both liboptional.dylib and the main binary via ImageRegistry.
     // The weak import should resolve to the real function.
-    let Some(data_lib) = read_fixture("weak_dylib/liboptional.dylib") else {
+    let Some(data_lib) = native_fixture("weak_dylib/liboptional.dylib") else {
         return;
     };
-    let Some(data_app) = read_fixture("weak_dylib/app") else {
+    let Some(data_app) = native_fixture("weak_dylib/app") else {
         return;
     };
 

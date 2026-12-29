@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Synthetic wire records only. No SDK headers or guest libraries required. */
 #include "burdettie_macho.h"
+/* Some release toolchains define NDEBUG implicitly. All calls below
+ * must execute even when the archive and harness are optimized. */
+#undef NDEBUG
 #include <assert.h>
 #include <string.h>
 
@@ -68,11 +71,50 @@ static void inspect(void) {
     m[79] = 1; /* section count exceeds command space */
     assert(INSPECT(sizeof m, 2) == BM_SHORT);
     m[79] = 0;
+    memset(m + 52, 0xff, 3); /* 0xffffff00 + 0x2000 crosses the 32-bit limit */
+    assert(INSPECT(sizeof m, 2) == BM_ADDRESS_32);
+    assert(offsets[0] == 11 && offsets[1] == 12 && offsets[2] == 13);
+    memset(m + 52, 0, 3);
+    m[54] = 0x10;
     assert(INSPECT(sizeof m, 2) == BM_OK);
     assert(info.cpu == 18 && info.big_endian == 1 && info.width == 32);
     assert(info.base == 4096 && info.span == 8192);
     assert(!offsets[0] && offsets[1] == 56 && offsets[2] == 13);
 #undef INSPECT
+}
+
+/* Little-endian, deliberately unaligned ARM64 metadata. The extra record
+ * tests both a late failure and the distinction between commands and segments. */
+static void limits(void) {
+    enum { n = BM_MAX_SEGMENTS, bytes = 32 + 72 * (n + 1) };
+    uint8_t storage[bytes + 1] = {0};
+    uint8_t *p = storage + 1;
+    memcpy(p, "\xcf\xfa\xed\xfe\x0c\0\0\x01", 8);
+    p[12] = 2;
+    p[16] = n + 1;
+    p[20] = (bytes - 32) & 255;
+    p[21] = (bytes - 32) >> 8;
+    for (size_t i = 0; i <= n; ++i) {
+        uint8_t *cmd = p + 32 + 72 * i;
+        cmd[0] = 0x19;
+        cmd[4] = 72;
+        cmd[26] = i;
+        cmd[28] = 1; /* virtual address is above 4 GiB */
+        cmd[33] = 16;
+    }
+    struct bm_image_v1 info = { .base = 99 };
+    uint32_t offsets[n + 3];
+    for (size_t i = 0; i < n + 3; ++i) offsets[i] = UINT32_MAX;
+#define CHECK_LIMIT() bm_inspect_v1(p, bytes, bytes, 4096, offsets + 1, n + 1, &info, sizeof info)
+    assert(CHECK_LIMIT() == BM_CAPACITY && info.base == 99);
+    for (size_t i = 0; i < n + 3; ++i) assert(offsets[i] == UINT32_MAX);
+    memcpy(p + 32 + 72 * n + 8, "__PAGEZERO", 10);
+    assert(CHECK_LIMIT() == BM_OK);
+    assert(info.cpu == 0x0100000c && info.width == 64 && !info.big_endian);
+    assert(info.base == (UINT64_C(1) << 32) && info.span == (n - 1) * 65536 + 4096);
+    for (size_t i = 0; i <= n; ++i) assert(offsets[i + 1] == i * 72);
+    assert(offsets[0] == UINT32_MAX && offsets[n + 2] == UINT32_MAX);
+#undef CHECK_LIMIT
 }
 
 static void mapping(void) {
@@ -98,6 +140,7 @@ static void mapping(void) {
 int main(void) {
     candidates();
     inspect();
+    limits();
     mapping();
     return 0;
 }

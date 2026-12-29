@@ -1,4 +1,7 @@
-use crate::{prefix, Error};
+use crate::{
+    mapping::{Extent, Span},
+    prefix, Error,
+};
 use object::{
     macho,
     read::macho::{LoadCommandData, LoadCommandIterator, MachHeader},
@@ -17,6 +20,17 @@ pub struct Header {
     pub flags: u32,
     pub reserved: Option<u32>,
     pub big_endian: bool,
+}
+
+impl Header {
+    /// Byte offset of the first command within the selected thin image.
+    pub fn command_offset(self) -> usize {
+        if self.reserved.is_some() {
+            size_of::<macho::MachHeader64<Order>>()
+        } else {
+            size_of::<macho::MachHeader32<Order>>()
+        }
+    }
 }
 
 /// Only the header and declared command area need to be present.
@@ -83,6 +97,57 @@ impl<'a> Image<'a> {
 
     pub fn header(&self) -> Header {
         self.header
+    }
+
+    /// Validate every loader record and compute the unslid reservation.
+    /// `slice_size` is the backing length of this image, even when only
+    /// metadata was supplied to `parse`. The consumer sets the segment
+    /// budget and alignment. An image with no mapped segments returns 0..0.
+    pub fn loader_span(
+        &self,
+        slice_size: u64,
+        alignment: u64,
+        segment_limit: usize,
+    ) -> Result<core::ops::Range<u64>, Error> {
+        if !alignment.is_power_of_two() {
+            return Err(Error::InvalidLayout);
+        }
+        if self.header.command_offset() as u64 + self.area.len() as u64 > slice_size {
+            return Err(Error::FileRange);
+        }
+        let mut span = Span::default();
+        let mut count = 0;
+        for command in self.commands() {
+            let Some(s) = command?.check_loader_record()? else {
+                continue;
+            };
+            let extent = Extent {
+                address: s.vmaddr,
+                size: s.vmsize,
+                offset: s.fileoff,
+                file_size: s.filesize,
+            };
+            // Even skipped segments must point inside the selected slice.
+            extent.check_file_range(slice_size)?;
+            // A narrow segment's two u32 fields can be added in u64.
+            if self.header.reserved.is_none() && s.vmaddr + s.vmsize > 1u64 << 32 {
+                return Err(Error::Address32);
+            }
+            // Debug-only segments can have file data but no VM coverage.
+            if s.vmsize == 0 || s.name == b"__PAGEZERO" {
+                continue;
+            }
+            span.include(extent, slice_size)?;
+            count += 1;
+            if count > segment_limit {
+                return Err(Error::TooManySegments);
+            }
+        }
+        if count == 0 {
+            Ok(0..0)
+        } else {
+            span.reservation(alignment)
+        }
     }
 
     pub fn commands(&self) -> impl Iterator<Item = Result<Command<'a>, Error>> + '_ {

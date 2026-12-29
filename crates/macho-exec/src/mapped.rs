@@ -214,6 +214,7 @@ impl MappedImage {
     /// the Mach-O segment alignment, multiple segments may share a host
     /// page.  In that case the page receives the **union** of the
     /// segments' declared permissions so that no segment loses access.
+    /// Whole pages between segments are inaccessible after finalization.
     pub fn protect(&self) -> Result<(), ExecError> {
         self.protect_page_aware(false)
     }
@@ -227,7 +228,16 @@ impl MappedImage {
                 source: std::io::Error::other("invalid host page size"),
             });
         }
-        let mut ranges = Vec::with_capacity(self.segments.len());
+        let mut ranges = Vec::with_capacity(self.segments.len() + 1);
+        if !executable_only && self.alloc_size != 0 {
+            // Include the entire reservation in the sweep. Zero adds no
+            // permissions to occupied pages and closes unused fixup pages.
+            ranges.push(Run {
+                start: self.alloc_base as u64,
+                end: (self.alloc_base as u64) + self.alloc_size as u64,
+                bits: 0,
+            });
+        }
         for seg in &self.segments {
             if executable_only && !seg.protection.contains(VmProt::EXECUTE) {
                 continue;

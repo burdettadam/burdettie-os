@@ -11,9 +11,7 @@ fn inspect(file: &[u8], requested_cpu: u32) -> Result<Option<u32>, Error> {
         return Ok(None);
     };
     let image = Image::parse(row.data(file)?)?;
-    for command in image.commands() {
-        let _kind = command?.kind();
-    }
+    let _reservation = image.loader_span(row.size, 4096, 64)?;
     Ok(Some(image.header().subtype))
 }
 ```
@@ -27,7 +25,7 @@ fn inspect(file: &[u8], requested_cpu: u32) -> Result<Option<u32>, Error> {
 
 ## Loader-facing helpers
 
-`Command::check_loader_record` adds width, alignment, section, thread-payload, path and fixed-command checks for loaders. Use it on every command before acting on the image. The report reader can still preserve an opaque command. Architecture-specific thread flavors, CPU policy and dynamic linking belong to the caller.
+`Command::check_loader_record` adds width, alignment, section, thread-payload, path and fixed-command checks for loaders. Use `Image::loader_span(slice_size, alignment, segment_limit)` to check every record and obtain the unslid reservation. Supply the selected slice length even if only the command prefix is buffered. The caller chooses the alignment and maximum number of mapped segments. The check bounds file ranges for all segments, excludes `__PAGEZERO` and zero-VM segments from placement and enforces the 32-bit guest address ceiling. The result is 0..0 for an empty reservation. The report reader can still preserve an opaque command. Architecture-specific thread flavors, CPU policy and dynamic linking belong to the caller.
 
 The `mapping` module computes checked extents, contiguous reservations, zero-fill ranges and protection intervals without allocating or performing system calls. Use `Span` for the unslid image, then call `Extent::layout` with a relocated address and the actual slice offset. The host page size controls mappings. The tail alignment controls guest coverage, with 1 for a byte-precise end. Both must be powers of two. `protection_runs` unions overlapping bits, coalesces adjacent identical runs and skips gaps. Its work scales quadratically with the number of segments and independently of the number of pages. Apply a consumer-specific segment limit to untrusted inputs.
 

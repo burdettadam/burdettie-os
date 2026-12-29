@@ -7,7 +7,9 @@ use macho_exec::{apply_chained_fixups, call_entry, call_entry_interpreted, Mappe
 use macho_map::MappingPlan;
 use macho_parse::parse;
 
-use common::{default_mapper, default_stub_resolver, default_unwind, read_fixture};
+use common::{
+    default_mapper, default_stub_resolver, default_unwind, interpreter_fixture, native_fixture,
+};
 
 fn synthetic_unixthread_entry(
     image: &MappedImage,
@@ -32,7 +34,7 @@ fn synthetic_unixthread_entry(
 
 #[test]
 fn controlled_entry_return42() {
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = native_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -58,7 +60,7 @@ fn controlled_entry_preserves_stack() {
     let canary: u64 = 0xDEAD_BEEF_CAFE_BABE;
     let stored_canary = canary;
 
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = native_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -79,7 +81,7 @@ fn controlled_entry_preserves_stack() {
 
 #[test]
 fn controlled_entry_return42_unixthread() {
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = native_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -103,7 +105,7 @@ fn controlled_entry_return42_unixthread() {
 
 #[test]
 fn controlled_entry_simple_cli() {
-    let Some(data) = read_fixture("simple_cli/app") else {
+    let Some(data) = native_fixture("simple_cli/app") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -144,7 +146,7 @@ fn controlled_entry_simple_cli() {
 /// Expected result: w0 = 42 (0x2A).
 #[test]
 fn interpreted_entry_return42() {
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = interpreter_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -168,7 +170,7 @@ fn interpreted_entry_return42() {
 
 #[test]
 fn interpreted_entry_return42_unixthread() {
-    let Some(data) = read_fixture("return42/return42") else {
+    let Some(data) = interpreter_fixture("return42/return42") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -196,7 +198,7 @@ fn interpreted_entry_return42_unixthread() {
 /// (outside mapped memory), it auto-stubs the call and returns 0.
 #[test]
 fn interpreted_entry_simple_cli() {
-    let Some(data) = read_fixture("simple_cli/app") else {
+    let Some(data) = interpreter_fixture("simple_cli/app") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -235,7 +237,7 @@ fn interpreted_entry_simple_cli() {
 /// Since printf is auto-FFI-stubbed, we just verify exit code == 0.
 #[test]
 fn interpreted_entry_constructor_test() {
-    let Some(data) = read_fixture("constructor_test/app") else {
+    let Some(data) = interpreter_fixture("constructor_test/app") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -317,7 +319,7 @@ fn interpreted_entry_constructor_test() {
 /// Expected result: exit code 0.
 #[test]
 fn interpreted_entry_process_info() {
-    let Some(data) = read_fixture("process_info/process_info") else {
+    let Some(data) = interpreter_fixture("process_info/process_info") else {
         return;
     };
     let parsed = parse(&data).unwrap();
@@ -366,7 +368,7 @@ fn interpreted_overhead_report() {
     eprintln!("├─────────────────────┼─────────────┼──────────────┤");
 
     for &(path, name, expected_exit) in fixtures {
-        let Some(data) = read_fixture(path) else {
+        let Some(data) = interpreter_fixture(path) else {
             eprintln!("│ {name:<19} │ SKIPPED     │              │");
             continue;
         };

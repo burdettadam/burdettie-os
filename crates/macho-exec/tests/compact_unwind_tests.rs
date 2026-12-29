@@ -3,9 +3,8 @@
 use macho_exec::compact_to_ehframe::{generate_eh_frame, parse_compact_unwind};
 use macho_parse::parse;
 
-fn read_fixture(name: &str) -> Option<Vec<u8>> {
-    macho_fixtures::read_fixture(name)
-}
+mod common;
+use common::read_fixture;
 
 /// Extract the raw `__unwind_info` section bytes from a parsed Mach-O.
 fn extract_unwind_info(data: &[u8]) -> Option<Vec<u8>> {
