@@ -69,6 +69,9 @@ pub enum ExecError {
     #[error("no entry point found in binary")]
     NoEntryPoint,
 
+    #[error("invalid chained fixups: {0}")]
+    InvalidChainedFixups(#[source] macho_parse::ParseError),
+
     #[error("fixup target segment index {index} out of range (have {count} segments)")]
     FixupSegmentOutOfRange { index: usize, count: usize },
 

@@ -1,15 +1,13 @@
-//! Chained fixup walking: LC_DYLD_CHAINED_FIXUPS processing.
-
-mod imports;
-mod walk;
+//! Apply a validated chain plan. Decoding stays in macho-parse.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use macho_parse::ParsedMachO;
-use macho_types::load_command::{LoadCommandPayload, LoadCommandType};
+use macho_parse::fixups::{read_chained_fixups, ChainedImport, ChainedPlan};
+use macho_parse::{ChainedFixup, ParsedMachO};
 
 use super::resolver::SymbolResolver;
-use crate::{ExecError, MappedImage, MappedSegment};
+use crate::ptrauth::{pac_sign_pointer, PacKey};
+use crate::{ExecError, MappedImage};
 
 // ── Unresolved-bind trap ────────────────────────────────────────────
 //
@@ -50,15 +48,6 @@ pub fn unresolved_bind_trap_addr() -> u64 {
     trap_addr()
 }
 
-/// A parsed import entry from the chained fixups imports table.
-#[derive(Debug)]
-struct ChainedImport {
-    #[allow(dead_code)]
-    lib_ordinal: u8,
-    weak: bool,
-    name: String,
-}
-
 /// Apply chained fixups to a mapped image.
 ///
 /// Returns (rebase_count, bind_count).
@@ -68,212 +57,104 @@ pub fn apply_chained_fixups(
     binary_data: &[u8],
     resolver: &dyn SymbolResolver,
 ) -> Result<(usize, usize), ExecError> {
-    let (fixup_off, fixup_size) = parsed
-        .commands
-        .iter()
-        .find_map(|cmd| {
-            if cmd.cmd == LoadCommandType::DyldChainedFixups {
-                if let LoadCommandPayload::LinkEdit {
-                    data_off,
-                    data_size,
-                } = &cmd.payload
-                {
-                    return Some((*data_off, *data_size));
-                }
-            }
-            None
-        })
+    let plan = read_chained_fixups(parsed, binary_data)
+        .map_err(ExecError::InvalidChainedFixups)?
         .ok_or(ExecError::NoEntryPoint)?;
-
-    let base = fixup_off as usize;
-    let end = base + fixup_size as usize;
-    if end > binary_data.len() || fixup_size < 32 {
-        return Ok((0, 0));
-    }
-
-    let buf = &binary_data[base..end];
-
-    // Parse dyld_chained_fixups_header
-    let starts_offset = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-    let imports_offset = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-    let symbols_offset = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
-    let imports_count = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
-    let imports_format = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-
-    let imports = imports::parse_imports(
-        buf,
-        imports_offset,
-        imports_count,
-        symbols_offset,
-        imports_format,
-    );
-
-    log::debug!(
-        "chained fixups: imports_count={imports_count}, imports_format={imports_format}, parsed={} imports",
-        imports.len()
-    );
-
-    if starts_offset + 4 > buf.len() {
-        return Ok((0, 0));
-    }
-    let seg_count = u32::from_le_bytes([
-        buf[starts_offset],
-        buf[starts_offset + 1],
-        buf[starts_offset + 2],
-        buf[starts_offset + 3],
-    ]) as usize;
-
-    let offsets_start = starts_offset + 4;
-    if offsets_start + seg_count * 4 > buf.len() {
-        return Ok((0, 0));
-    }
-
-    let mut rebase_count = 0usize;
-    let mut bind_count = 0usize;
-
-    let preferred_base = parsed
-        .segments
-        .iter()
-        .find(|s| s.name != "__PAGEZERO")
-        .map(|s| s.vmaddr)
-        .unwrap_or(0);
-
-    for seg_i in 0..seg_count {
-        let off_pos = offsets_start + seg_i * 4;
-        let seg_info_offset = u32::from_le_bytes([
-            buf[off_pos],
-            buf[off_pos + 1],
-            buf[off_pos + 2],
-            buf[off_pos + 3],
-        ]) as usize;
-
-        if seg_info_offset == 0 {
-            continue;
-        }
-
-        let abs = starts_offset + seg_info_offset;
-        if abs + 22 > buf.len() {
-            continue;
-        }
-
-        let page_size = u16::from_le_bytes([buf[abs + 4], buf[abs + 5]]) as usize;
-        let pointer_format = u16::from_le_bytes([buf[abs + 6], buf[abs + 7]]);
-        log::debug!(
-            "chained fixups: seg[{seg_i}] pointer_format={pointer_format}, page_size={page_size}, seg_info_offset={seg_info_offset:#x}"
-        );
-        let segment_offset = u64::from_le_bytes([
-            buf[abs + 8],
-            buf[abs + 9],
-            buf[abs + 10],
-            buf[abs + 11],
-            buf[abs + 12],
-            buf[abs + 13],
-            buf[abs + 14],
-            buf[abs + 15],
-        ]);
-        let page_count = u16::from_le_bytes([buf[abs + 20], buf[abs + 21]]) as usize;
-
-        let page_starts_base = abs + 22;
-        if page_starts_base + page_count * 2 > buf.len() {
-            continue;
-        }
-
-        let mapped_seg = find_mapped_segment_for_chain(image, parsed, seg_i, segment_offset);
-        let Some(mapped_seg) = mapped_seg else {
-            log::debug!("chained fixups: seg[{seg_i}] no mapped segment found");
-            continue;
-        };
-
-        log::debug!(
-            "chained fixups: seg[{seg_i}] page_count={page_count}, mapped segment base={:p}, size={}",
-            mapped_seg.base, mapped_seg.size
-        );
-
-        for page_i in 0..page_count {
-            let ps_off = page_starts_base + page_i * 2;
-            let page_start = u16::from_le_bytes([buf[ps_off], buf[ps_off + 1]]);
-            if page_start == 0xFFFF {
-                continue;
-            }
-
-            let chain_base = page_i * page_size + page_start as usize;
-            let (r, b) = walk::walk_chain(
-                mapped_seg,
-                chain_base,
-                pointer_format,
-                image.slide,
-                preferred_base,
-                &imports,
-                resolver,
-            );
-            rebase_count += r;
-            bind_count += b;
-        }
-    }
-
-    Ok((rebase_count, bind_count))
+    apply_chained_plan(image, parsed, &plan, resolver)
 }
 
-fn find_mapped_segment_for_chain<'a>(
-    image: &'a MappedImage,
+/// Preflight all destinations before resolving any imports or patching memory.
+/// Only callers that decoded this image with read_chained_fixups pass a plan.
+pub(crate) fn apply_chained_plan(
+    image: &MappedImage,
     parsed: &ParsedMachO,
-    seg_index: usize,
-    _segment_offset: u64,
-) -> Option<&'a MappedSegment> {
-    let seg = parsed.segments.get(seg_index)?;
-    if seg.name == "__PAGEZERO" {
-        return None;
-    }
-    image.segment(&seg.name)
-}
-
-/// Resolve a chained bind import and write the address, returning true if bound.
-///
-/// If the symbol cannot be resolved, writes the address of
-/// [`unresolved_bind_trap`] so that calling through the GOT slot
-/// produces a deterministic diagnostic instead of a hard crash.
-fn resolve_and_write_bind(
-    seg: &MappedSegment,
-    offset: usize,
-    ordinal: usize,
-    addend: u64,
-    imports: &[ChainedImport],
+    plan: &ChainedPlan<'_>,
     resolver: &dyn SymbolResolver,
-) -> bool {
-    let import_name = imports.get(ordinal).map(|i| i.name.as_str()).unwrap_or("?");
-    let addr = match resolve_bind_addr(ordinal, addend, imports, resolver) {
-        Some(a) => a,
-        None => {
-            // Install the trap so the slot is callable without crashing.
-            note_unresolved_bind();
-            trap_addr()
-        }
-    };
-    log::trace!("  write_bind: seg+{offset:#x} = {addr:#x} (ordinal={ordinal}, '{import_name}')");
-    unsafe {
-        let ptr = seg.base.add(offset) as *mut u64;
-        ptr.write_unaligned(addr);
+) -> Result<(usize, usize), ExecError> {
+    let mut bases = vec![None; parsed.segments.len()];
+    for index in plan.segment_indices() {
+        let base = image.file_backed_base(&parsed.segments[index]).ok_or(
+            ExecError::FixupSegmentOutOfRange {
+                index,
+                count: image.segments.len(),
+            },
+        )?;
+        bases[index] = Some(base);
     }
-    true
+
+    let mut rebases = 0;
+    let mut binds = 0;
+    // Let the iterator consume each segment in one inner loop.
+    plan.sites().try_for_each(|site| -> Result<(), ExecError> {
+        let site = site.map_err(ExecError::InvalidChainedFixups)?;
+        let (index, offset, mut value) = match site.fixup {
+            ChainedFixup::Rebase {
+                segment_index,
+                page_offset,
+                target,
+            } => {
+                rebases += 1;
+                (
+                    segment_index,
+                    page_offset,
+                    target.wrapping_add_signed(image.slide),
+                )
+            }
+            ChainedFixup::Bind {
+                segment_index,
+                page_offset,
+                ordinal,
+                addend,
+            } => {
+                binds += 1;
+                let value = resolve_bind_addr(ordinal as usize, addend, plan.imports(), resolver)
+                    .unwrap_or_else(|| {
+                        note_unresolved_bind();
+                        trap_addr()
+                    });
+                (segment_index, page_offset, value)
+            }
+        };
+        let base = bases[index].ok_or(ExecError::FixupSegmentOutOfRange {
+            index,
+            count: image.segments.len(),
+        })?;
+        let slot = base.wrapping_add(offset as usize).cast::<u64>();
+        if let Some(auth) = site.auth {
+            // SAFETY: use the same resolved value and destination as the plain write.
+            value = unsafe {
+                pac_sign_pointer(
+                    value,
+                    PacKey::from_bits(auth.key.into()),
+                    slot as u64,
+                    auth.diversity,
+                    auth.addr_diversity,
+                )
+            };
+        }
+        // SAFETY: preflight covered all eight bytes inside the live writable
+        // reservation. Fixups run before final protection. Slots may be unaligned.
+        unsafe { slot.write_unaligned(value) };
+        Ok(())
+    })?;
+    Ok((rebases, binds))
 }
 
 /// Resolve a chained bind import, returning the address or None.
-///
-/// Used by walk.rs for both plain and auth binds (auth binds PAC-sign afterward).
 ///
 /// For C++ constructor/destructor symbols, the resolved address is wrapped
 /// in a thunk that preserves `x0` (`this`) across the call, compensating
 /// for the Apple ARM64 vs AAPCS64 ABI difference.
 fn resolve_bind_addr(
     ordinal: usize,
-    addend: u64,
-    imports: &[ChainedImport],
+    addend: i64,
+    imports: &[ChainedImport<'_>],
     resolver: &dyn SymbolResolver,
 ) -> Option<u64> {
     let import = imports.get(ordinal)?;
 
     if let Some(addr) = resolver.resolve(&import.name) {
-        let final_addr = addr + addend;
+        let final_addr = addr.wrapping_add_signed(addend);
         // On Linux, wrap C++ constructors/destructors so macOS callers
         // that expect `this` returned in x0 don't crash.
         #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
@@ -292,28 +173,8 @@ fn resolve_bind_addr(
         );
         runtime_diagnostics::emit(runtime_diagnostics::DiagEvent::BindFailed {
             ordinal,
-            symbol: import.name.clone(),
+            symbol: import.name.to_string(),
         });
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::walk::chain_stride;
-
-    #[test]
-    fn chain_stride_values() {
-        assert_eq!(chain_stride(1), 8);
-        assert_eq!(chain_stride(2), 4);
-        assert_eq!(chain_stride(6), 4);
-        assert_eq!(chain_stride(12), 8);
-    }
-
-    #[test]
-    fn parse_imports_empty() {
-        let buf = vec![0u8; 64];
-        let imports = super::imports::parse_imports(&buf, 0, 0, 32, 1);
-        assert!(imports.is_empty());
     }
 }

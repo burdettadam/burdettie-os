@@ -206,6 +206,31 @@ impl MappedImage {
         Some(unsafe { seg.base.add(offset as usize) })
     }
 
+    /// Match a file-backed segment by address and source range. Keep pointer
+    /// provenance tied to the private reservation even when names repeat.
+    pub(crate) fn file_backed_base(&self, source: &macho_types::Segment) -> Option<*mut u8> {
+        let address = source.vmaddr.wrapping_add_signed(self.slide);
+        let start = usize::try_from(address)
+            .ok()?
+            .checked_sub(self.alloc_base.addr())?;
+        let len = usize::try_from(source.filesize).ok()?;
+        if start.checked_add(len)? > self.alloc_size {
+            return None;
+        }
+        let base = self.alloc_base.wrapping_add(start);
+        self.segments
+            .iter()
+            .find(|s| {
+                s.base == base
+                    && s.vmaddr == source.vmaddr
+                    && s.name == source.name
+                    && s.fileoff == source.fileoff
+                    && s.filesize == source.filesize
+                    && len <= s.size
+            })
+            .map(|_| base)
+    }
+
     /// Tighten memory protections to match declared segment permissions.
     ///
     /// Must be called after all fixups have been applied.

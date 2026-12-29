@@ -124,3 +124,105 @@ fn linux_mapping_copies_zero_fills_and_seals_only_the_declared_pages(
     assert_eq!(permissions()?, ["r-x", "---", "rw-", "r--", "r--"]);
     Ok(())
 }
+
+mod chained {
+    use super::*;
+    use macho_exec::{apply_chained_fixups, SymbolResolver};
+    use macho_fixtures::chained::{image, BASE, CHAINS, SLOTS};
+    use macho_parse::{parse, ParsedMachO};
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct Resolver(Cell<usize>);
+
+    impl SymbolResolver for Resolver {
+        fn resolve(&self, name: &str) -> Option<u64> {
+            self.0.set(self.0.get() + 1);
+            (name == "_foo").then_some(0x2000)
+        }
+    }
+
+    fn map(bytes: &[u8]) -> (ParsedMachO, MappedImage) {
+        let parsed = parse(bytes).unwrap();
+        let plan = MappingPlan::from_parsed(&parsed);
+        let mapped = MappedImage::map(&plan, bytes, default_mapper(), default_unwind()).unwrap();
+        (parsed, mapped)
+    }
+
+    fn slots(mapped: &MappedImage) -> [u64; 3] {
+        let data = mapped.segment("__DATA").unwrap();
+        assert!(data.size >= 24);
+        // SAFETY: the synthetic segment holds three initialized words and is
+        // still readable in this test. No fixture is ever executed.
+        unsafe { data.base.cast::<[u64; 3]>().read_unaligned() }
+    }
+
+    #[test]
+    fn applies_all_chains_from_immutable_file_bytes() {
+        let bytes = image();
+        let (parsed, mapped) = map(&bytes);
+        let resolver = Resolver::default();
+        let base = BASE.wrapping_add_signed(mapped.slide);
+        // Reapplying the same plan must never decode the already patched words.
+        for _ in 0..2 {
+            assert_eq!(
+                apply_chained_fixups(&mapped, &parsed, &bytes, &resolver).unwrap(),
+                (2, 1)
+            );
+            assert_eq!(slots(&mapped), [base + 0x1234, 0x1ffc, base + 0x1020]);
+        }
+        assert_eq!(resolver.0.get(), 2);
+    }
+
+    #[test]
+    fn missing_weak_import_stays_null_even_with_a_nonzero_addend() {
+        for weak in [true, false] {
+            let mut bytes = image();
+            bytes[CHAINS + 74] = u8::from(weak);
+            bytes[CHAINS + 88..CHAINS + 92].copy_from_slice(b"_bar");
+            let (parsed, mapped) = map(&bytes);
+            let before = slots(&mapped);
+            let resolver = Resolver::default();
+            apply_chained_fixups(&mapped, &parsed, &bytes, &resolver).unwrap();
+            let value = slots(&mapped)[1];
+            assert_ne!(value, before[1]);
+            assert_eq!(value == 0, weak);
+            assert_eq!(resolver.0.get(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_last_ordinal_leaves_earlier_slots_and_resolver_untouched() {
+        let mut bytes = image();
+        bytes[SLOTS + 16..CHAINS].copy_from_slice(&((1_u64 << 63) | 1).to_le_bytes());
+        let (parsed, mapped) = map(&bytes);
+        let before = slots(&mapped);
+        let resolver = Resolver::default();
+        assert!(matches!(
+            apply_chained_fixups(&mapped, &parsed, &bytes, &resolver),
+            Err(ExecError::InvalidChainedFixups(_))
+        ));
+        assert_eq!(resolver.0.get(), 0);
+        assert_eq!(slots(&mapped), before);
+    }
+
+    #[test]
+    fn destination_must_match_the_source_file_range_even_with_spare_host_page_space() {
+        let bytes = image();
+        let (parsed, mut mapped) = map(&bytes);
+        let before = slots(&mapped);
+        mapped
+            .segments
+            .iter_mut()
+            .find(|s| s.name == "__DATA")
+            .unwrap()
+            .filesize = 16;
+        let resolver = Resolver::default();
+        assert!(matches!(
+            apply_chained_fixups(&mapped, &parsed, &bytes, &resolver),
+            Err(ExecError::FixupSegmentOutOfRange { .. })
+        ));
+        assert_eq!(resolver.0.get(), 0);
+        assert_eq!(slots(&mapped), before);
+    }
+}

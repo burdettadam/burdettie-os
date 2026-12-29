@@ -141,34 +141,28 @@ impl ImageRegistry {
             fallback: system_resolver,
         };
         for loaded in &self.images {
-            let raw_fixups = extract_fixups(&loaded.parsed, &loaded.data);
-            let fixups =
-                normalize_classic_fixups_for_mapping(&loaded.parsed, &loaded.image, &raw_fixups);
-            match &fixups.model {
-                FixupModel::Chained { .. } => {
-                    let (rebase_count, bind_count) = crate::apply_chained_fixups(
-                        &loaded.image,
-                        &loaded.parsed,
-                        &loaded.data,
-                        &composite,
-                    )?;
-                    log::debug!(
-                        "chained fixups for {}: {} rebases, {} binds",
-                        loaded.install_name,
-                        rebase_count,
-                        bind_count
-                    );
-                }
-                FixupModel::Classic => {
-                    // Apply classic rebase opcodes (add slide)
-                    crate::apply_rebases(&loaded.image, &fixups)?;
-                    // Apply classic bind opcodes via composite resolver
-                    // Build a BindingReport-compatible lookup from the composite resolver
-                    apply_classic_binds_with_resolver(&loaded.image, &fixups, &composite)?;
-                }
-                FixupModel::None => {
-                    // No fixups to apply
-                }
+            if let Some(plan) =
+                macho_parse::fixups::read_chained_fixups(&loaded.parsed, &loaded.data)
+                    .map_err(ExecError::InvalidChainedFixups)?
+            {
+                let (rebases, binds) = crate::fixup::apply_chained_plan(
+                    &loaded.image,
+                    &loaded.parsed,
+                    &plan,
+                    &composite,
+                )?;
+                log::debug!(
+                    "chained fixups for {}: {rebases} rebases, {binds} binds",
+                    loaded.install_name
+                );
+                continue;
+            }
+            let raw = extract_fixups(&loaded.parsed, &loaded.data);
+            if matches!(raw.model, FixupModel::Classic) {
+                let fixups =
+                    normalize_classic_fixups_for_mapping(&loaded.parsed, &loaded.image, &raw);
+                crate::apply_rebases(&loaded.image, &fixups)?;
+                apply_classic_binds_with_resolver(&loaded.image, &fixups, &composite)?;
             }
         }
 
