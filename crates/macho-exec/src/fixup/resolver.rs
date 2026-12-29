@@ -54,6 +54,7 @@ impl StubResolver {
     /// Libraries to preload so their symbols are available via RTLD_DEFAULT.
     /// Without this, dlsym can't find symbols from frameworks/libraries
     /// that the host process doesn't directly link.
+    #[cfg(target_os = "macos")]
     const PRELOAD_LIBRARIES: &[&str] = &[
         "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
         "/System/Library/Frameworks/Foundation.framework/Foundation",

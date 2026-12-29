@@ -295,7 +295,12 @@ impl MappedImage {
 impl Drop for MappedImage {
     fn drop(&mut self) {
         // Unregister any unwind sections for this image before unmapping
-        if let Some(text_seg) = self.segments.iter().find(|s| s.name == "__TEXT") {
+        if let Some(text_seg) = self
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .or_else(|| self.segments.iter().find(|s| s.name == "__TEXT_EXEC"))
+        {
             if let Err(e) = self.unwind.unregister(text_seg.base as usize) {
                 log::warn!("MappedImage Drop: failed to unregister unwind info: {}", e);
             }

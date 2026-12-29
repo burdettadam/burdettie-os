@@ -7,23 +7,53 @@
 //! If a mapped Mach-O only contains `__unwind_info` (compact unwind) and no
 //! `__eh_frame`, we convert it on the fly via [`macho_exec::compact_to_ehframe`].
 
+use gimli::{BaseAddresses, CieOrFde, EhFrame, NativeEndian, UnwindSection};
 use platform_core::unwind::UnwindRegistry;
 use platform_core::PalError;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Per-image book-keeping for generated `.eh_frame` buffers.
-struct RegisteredImage {
-    /// Heap-allocated `.eh_frame` bytes.  Must stay alive while registered.
-    _eh_frame_buf: Vec<u8>,
-    /// Pointer that was passed to `__register_frame`.
-    eh_frame_ptr: *const u8,
+/// Stable, owned storage. Deregister the same address before freeing it, even
+/// when an image is replaced or the registry itself is dropped.
+struct RegisteredImage(Vec<u8>);
+
+impl Drop for RegisteredImage {
+    fn drop(&mut self) {
+        deregister_frame(self.0.as_ptr());
+    }
 }
 
-// SAFETY: the pointer is to a heap allocation we own, and only accessed
-// under the mutex.
-unsafe impl Send for RegisteredImage {}
-unsafe impl Sync for RegisteredImage {}
+/// Mach-O gives us a byte count. Linux __register_frame takes only a pointer
+/// and walks records until a zero length. A CIE describes the encoding, but
+/// only FDEs describe code. In particular, LLD may leave a lone CIE alongside
+/// compact unwind information.
+fn prepare_frames(mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, PalError> {
+    let section = EhFrame::new(&bytes, NativeEndian);
+    let bases = BaseAddresses::default().set_eh_frame(bytes.as_ptr() as u64);
+    let mut entries = section.entries(&bases);
+    let mut has_fde = false;
+    let invalid = |e| PalError::Other(format!("invalid __eh_frame: {e}"));
+    while let Some(entry) = entries.next().map_err(invalid)? {
+        let offset = match entry {
+            CieOrFde::Cie(cie) => cie.offset(),
+            CieOrFde::Fde(partial) => {
+                let fde = partial.parse(EhFrame::cie_from_offset).map_err(invalid)?;
+                has_fde = true;
+                fde.offset()
+            }
+        };
+        // libgcc's registration interface expects 32-bit record lengths.
+        if bytes[offset..].starts_with(&u32::MAX.to_ne_bytes()) {
+            return Err(PalError::Other("unsupported DWARF64 frame length".into()));
+        }
+    }
+    if !has_fde {
+        return Ok(None);
+    }
+    // Zero padding at the end of an FDE is not a separate length field.
+    bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    Ok(Some(bytes))
+}
 
 /// Unwind registry for Linux using `__register_frame` / `__deregister_frame`.
 pub struct LinuxUnwindRegistry {
@@ -70,36 +100,35 @@ impl UnwindRegistry for LinuxUnwindRegistry {
             return Ok(());
         };
 
-        if buf.is_empty() {
+        let Some(buf) = prepare_frames(buf)? else {
             return Ok(());
-        }
+        };
 
+        let mut guard = self
+            .images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&text_start);
         let ptr = buf.as_ptr();
         register_frame(ptr);
+        let image = RegisteredImage(buf);
 
         log::debug!(
             "LinuxUnwindRegistry: registered eh_frame at {:p} ({} bytes) for text {:#x}",
             ptr,
-            buf.len(),
+            image.0.len(),
             text_start,
         );
-
-        let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            text_start,
-            RegisteredImage {
-                _eh_frame_buf: buf,
-                eh_frame_ptr: ptr,
-            },
-        );
-
+        guard.insert(text_start, image);
         Ok(())
     }
 
     fn unregister(&self, text_start: usize) -> Result<(), PalError> {
-        let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(img) = guard.remove(&text_start) {
-            deregister_frame(img.eh_frame_ptr);
+        let mut guard = self
+            .images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.remove(&text_start).is_some() {
             log::debug!(
                 "LinuxUnwindRegistry: deregistered eh_frame for text {:#x}",
                 text_start,
@@ -137,3 +166,39 @@ fn register_frame(_eh_frame: *const u8) {}
 
 #[cfg(not(target_os = "linux"))]
 fn deregister_frame(_eh_frame: *const u8) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn cie_only_has_no_code_to_register() {
+        // A standalone x86-64 zR CIE, as emitted by LLD for return42.
+        let bytes = vec![
+            20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x10, 12, 7, 8, 0x90, 1, 0,
+            0,
+        ];
+        assert!(prepare_frames(bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_records_need_a_separate_terminator() {
+        use macho_exec::compact_to_ehframe::{generate_eh_frame, CompactEntry};
+        let entry = CompactEntry {
+            func_offset: 64,
+            func_length: 16,
+            encoding: 0x0400_0000,
+            personality_slot_offset: None,
+            lsda_offset: None,
+        };
+        let frames = generate_eh_frame(&[entry], 0x10000);
+        let unterminated = &frames[..frames.len() - 4];
+        assert_eq!(
+            prepare_frames(unterminated.to_vec()).unwrap().unwrap(),
+            frames
+        );
+        assert!(prepare_frames(unterminated[..unterminated.len() - 1].to_vec()).is_err());
+        assert!(prepare_frames(frames).unwrap().is_some());
+    }
+}

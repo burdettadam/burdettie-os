@@ -21,31 +21,38 @@ fn collect_unwind_sections(segments: &[Segment], slide: i64) -> Option<UnwindSec
     let text_exec_seg = segments.iter().find(|s| s.name == "__TEXT_EXEC");
 
     let primary = text_seg.or(text_exec_seg)?;
-    let text_start = (primary.vmaddr as i64 + slide) as usize;
-    let text_end = text_start + primary.vmsize as usize;
+    let text_start = usize::try_from(primary.vmaddr.checked_add_signed(slide)?).ok()?;
+    let text_end = text_start.checked_add(usize::try_from(primary.vmsize).ok()?)?;
 
     let mut compact_unwind = None;
     let mut eh_frame = None;
 
-    let seg_chain: Vec<&Segment> = segments
+    for seg in segments
         .iter()
         .filter(|s| s.name == "__TEXT" || s.name == "__TEXT_EXEC")
-        .collect();
-
-    for seg in seg_chain {
+    {
         for section in &seg.sections {
-            let sect_addr = (section.addr as i64 + slide) as usize;
-            let sect_len = section.size as usize;
-
-            match section.sectname.as_str() {
-                "__unwind_info" if compact_unwind.is_none() => {
-                    compact_unwind = Some((sect_addr, sect_len));
-                }
-                "__eh_frame" if eh_frame.is_none() => {
-                    eh_frame = Some((sect_addr, sect_len));
-                }
-                _ => {}
+            let slot = match section.sectname.as_str() {
+                "__unwind_info" if compact_unwind.is_none() => &mut compact_unwind,
+                "__eh_frame" if eh_frame.is_none() => &mut eh_frame,
+                _ => continue,
+            };
+            // Both the compact converter and platform registry read these
+            // addresses. Only pass nonempty ranges within the mapped segment.
+            if section.size == 0 {
+                continue;
             }
+            let offset = section.addr.checked_sub(seg.vmaddr)?;
+            let addr = usize::try_from(section.addr.checked_add_signed(slide)?).ok()?;
+            let len = usize::try_from(section.size).ok()?;
+            if offset.checked_add(section.size)? > seg.vmsize
+                || addr == 0
+                || len > isize::MAX as usize
+                || addr.checked_add(len).is_none()
+            {
+                return None;
+            }
+            *slot = Some((addr, len));
         }
     }
 
@@ -226,6 +233,19 @@ mod tests {
             nsects: sections.len() as u32,
             flags: 0,
             sections,
+        }
+    }
+
+    #[test]
+    fn unwind_sections_must_fit_their_own_text_mapping() {
+        let mut segment = make_text_segment(0x1000, 0x1000, false, true);
+        segment.sections[0].addr = 0x1f80;
+        let segments = std::slice::from_ref(&segment);
+        assert!(collect_unwind_sections(segments, 0).is_some());
+        assert!(collect_unwind_sections(segments, -0x1001).is_none());
+        for addr in [0xfff, 0x1f81, u64::MAX] {
+            segment.sections[0].addr = addr;
+            assert!(collect_unwind_sections(std::slice::from_ref(&segment), 0).is_none());
         }
     }
 
