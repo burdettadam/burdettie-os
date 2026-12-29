@@ -26,9 +26,11 @@ Install the Rust targets `x86_64-linux-android` and `aarch64-linux-android` and 
 ANDROID_NDK_HOME=/path/to/android-ndk-r29 scripts/qualify_macho_android.sh
 ```
 
-This builds the parser and map checks and links the C harness to each release archive twice. It checks that all five functions survived optimization and that every ELF load segment has at least 16 KiB alignment. Supplying Clang's compiler runtime before the Rust archive lets the linker satisfy compiler helpers without a substitute unwinder.
+This checks the parser, mapper and resolver and links the C harness to each release archive twice. It checks that all five functions survived optimization and that every ELF load segment has at least 16 KiB alignment. It also verifies the interpreter and Bionic dependencies for the dynamic probe and their absence for the static control. Supplying Clang's compiler runtime before the Rust archive lets the linker satisfy compiler helpers without a substitute unwinder.
 
 The command only builds and inspects files. In `crates/burdettie-macho-ffi/target/android-probes`, run `static-<target>` on a matching Linux kernel to exercise static Bionic. Run `abi-<target>` in matching Android user space to exercise the dynamic linker. Each should exit zero. The Android harness compares the page size from Bionic with the kernel auxiliary vector and checks the resulting partial-page and anonymous ranges. It does not issue guest mapping calls.
+
+For a 16 KiB guest, check the LOAD alignment of the runtime linker and its libraries as well as the probe. Use matching files from one runtime package. See the [guest results and negative control](../../docs/research/2026-12-29-macho-reader.md#android-boundary).
 
 ## Boundary
 

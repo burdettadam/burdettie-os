@@ -138,7 +138,18 @@ The updated shared reader suite passed under emulated ARM64, i686 and big-endian
 
 #### Android boundary
 
-[The offline Android script](../../scripts/qualify_macho_android.sh) checks the parser and mapper, links both release archives against static and dynamic Bionic and inspects their ELF files. NDK r29 (29.0.14206865), API 35, produced four probes with all five C ABI functions retained and 16 KiB LOAD alignment. The dynamic executables require libc.so and libdl.so. Static Bionic returned zero on local QEMU Linux 6.12.117 kernels for x86-64 with 4 KiB pages and AArch64 with 4 and 16 KiB pages. This included checking Bionic's page size against the auxiliary vector and planning an anonymous suffix. The dynamic probes were link-tested only. Android linker execution, application packaging, device mapping and OS policy still require Android testing.
+[The offline Android script](../../scripts/qualify_macho_android.sh) checks the parser, mapper and resolver, links the Rust C archive against static and dynamic Bionic and inspects each ELF. NDK r29 (29.0.14206865), API 35 produced four probes retaining all five functions with 16 KiB LOAD alignment. Static probes must have neither an interpreter nor dynamic dependencies. Dynamic probes must name `/system/bin/linker64`, `libc.so` and `libdl.so`. Swapping the roles failed inspection in both directions on each architecture.
+
+The same binaries ran locally in network-disabled QEMU system guests with Linux 6.12.117 and a minimal initramfs. For each row, the static control and the dynamic executable exited zero. Both check Bionic's page size against the kernel auxiliary vector and plan a partial page and anonymous suffix. A separate invocation of the matching `linker64 --list` on the dynamic probe found both libraries inside the runtime APEX. Omitting libdl.so made dynamic launch fail with a missing-library diagnostic and left the static control passing.
+
+| Guest architecture | Kernel page size | Runtime providing the linker and libraries |
+|---|---:|---|
+| x86-64 | 4 KiB | [AOSP runtime prebuilt](https://android.googlesource.com/platform/prebuilts/runtime/+/refs/heads/main/mainline/runtime/apex/) with Git blob `8763cb7be08e9490ea38865a282b7ec643390ce5` |
+| AArch64 | 4 and 16 KiB | [AOSP automated test device image](https://dl.google.com/android/repository/sys-img/aosp_atd/sys-img2-3.xml) `arm64-v8a-36_r01.zip`, build BE2A.250530.027, runtime APEX SHA-256 `cfbc255e641cbafd33912b4d6eb69d4b7f99883ccb36c7fe76e158ec44f180c5` |
+
+For reproduction, extract the runtime APEX read-only. Preserve `/apex/com.android.runtime/bin/linker64` and the matching `lib64/bionic` directory. Link `/system/bin/linker64` to that interpreter and set the probe directory's default linker search path to the Bionic directory. Use a fresh guest for the missing-library control. No Android system image or library is part of this repository.
+
+The earlier AOSP ARM64 runtime blob `26a7749e9b232184112897144c97128073776f2a` has 4 KiB LOAD alignment. It passed on 4 KiB and faulted on 16 KiB, including when invoking the linker directly. Replacing only the runtime with the 16 KiB-aligned test device files above allowed the unchanged probe to run. Check the entire loader and library set before attributing a failure to the archive. These tests exercise the Bionic ABI. Full Android startup, application packaging, mapping policy and physical devices remain open.
 
 #### Local measurements
 
@@ -165,6 +176,64 @@ For a separate C ABI measurement, the input was the two-slice simple_cli, with i
 | Native comparison without unwind tables | `55dcb8879d4d09845362b642a4ace5bb0b62cae735b384411d0ec69d489d9b23` |
 | Universal return42 | `b40fd3f483b4def72188d731d969306240de6ea246b61e5795f0a2e3ad109bc0` |
 | Universal simple_cli | `a147b22da011409b89928fb16da093a86adf216114f39d0d2590ba619c86b5fa` |
+
+### Burdettie chained-fixup consolidation
+
+The control is [5b7361e9](https://github.com/burdettadam/burdettie-os/commit/5b7361e9f87f59b6f41aac53d63c81b5a051ecaf). This stage concerns Burdettie's own consumers. Dynamic linking remains outside the shared no-std reader and the v1 C ABI. Darling retains its dyld, loader, server integration, execution lifetime and CPU backends.
+
+- [macho-parse](../../crates/macho-parse/src/fixups/chained.rs) uses [object's chained-fixup reader](https://docs.rs/object/0.41.1/object/read/macho/struct.DyldChainedFixups.html) directly with the same three features as the core. The lockfile gains one dependency edge and no packages. Only project types cross crate boundaries. The checked reader borrows the selected thin image and keeps one replayable iterator per affected segment. It validates the whole chain before exposing a plan. The existing inspection API collects actual binds and unslid rebase targets, including multiple starts on one page. Its `page_offset` remains segment-relative. A malformed chain yields an empty chained report. Use `read_chained_fixups` for an explicit error.
+- [macho-resolve](../../crates/macho-resolve/src/bind.rs) reads imports without walking the pointers. A stripped image can supply weak flags and signed dylib ordinals through that table. Pointer ordinals index the table and differ from library ordinals. Classic opcodes and the nlist fallback remain available.
+- [macho-exec](../../crates/macho-exec/src/fixup/chained/mod.rs) preflights all destinations against the actual reservation, virtual address and source range. It replays the plan over immutable file bytes, combines inline and table addends, resolves symbols and performs one unaligned store per pointer. Its weak, trap, C++ thunk and ARM64e policies remain local. The registry skips the old throwaway inspection pass. Removing the duplicate import parser and unsafe chain reader helped reduce the three crates’ source by 248 lines across the 11 files changed for chained fixups (511 added, 759 deleted).
+
+The execution path accepts little-endian 64-bit userland formats 2 and 6, plus ARM64 formats 1, 9 and 12. Shared-cache format 13, kernel formats and unsupported image classes produce a checked error. A malformed chained command cannot silently select classic execution. Classic legacy handling is unchanged. Cross-host parser tests do not qualify legacy guest execution or native ARM64e behavior.
+
+#### Independent checks for this stage
+
+Run `scripts/qualify_macho_reader.sh` without a fixture build. The synthetic image has a segment with no chains and two starts on the first page of the following segment. It covers all three import encodings, signed addends, special ordinals, repeated application, weak misses, incomplete tables and a bad final pointer. Failure of the final pointer leaves both the resolver and earlier destinations untouched. No test executes the synthetic bytes.
+
+For the independent comparison, run `llvm-objdump-19 --macho --chained-fixups --dyld-info` and `macho-inspect --json-full --cpu <arch>` on the same thin files. Compare ordered kinds and addresses using segment vmaddr plus the report offset. Compare rebase targets directly. For a bind, index LLVM's import table by the reported pointer ordinal and check the symbol and effective addend against LLVM's dyld listing. The corpus adds the x86-64 Objective-C example and four source-built pointer arrays to the 18 thin cases above. Use both architectures and N of 1 and 4096, a static integer initialized to 42, and an array of N volatile pointers to that integer. The entry point checks every pointer before returning the last value. Compile with Zig 0.13 cc at -O1 without stack protection, sanitizers or unwind tables, then link with the same LLD Darwin target, `-fixup_chains -e _main` and no system library.
+
+The other 20 inputs are paired x86-64 and ARM64 builds of objc_classes, objc_category, objc_foundation, protocol_basics, tlv_basic, dispatch_test, framework_style, its MyFramework library, struct_return and cf_bridging. All inputs came from repository or synthetic source. Local declarations and link-only text stubs supplied missing framework interfaces. There is no private Apple code, SDK, binary corpus or replacement runtime in this change. The generated examples establish behavior for these builds only.
+
+| Independent comparison | Result |
+|---|---|
+| Ordered chained sites against LLVM 19 | 43/43 thin images matched, including 8,474 rebases and 233 binds. Only the two empty cases matched on the control. |
+| Other fields of the full JSON report against the control | Identical on all 43 after removing the chained list |
+| Thin versus universal slice using llvm-lipo | 42/42 byte-identical in each JSON mode. Only the minimal x86-64 Objective-C case lacked an ARM64 peer. |
+| GNU Linux system guests, networking disabled | Seven mapping, four chain and one TLV test passed per guest. x86-64 used 4 KiB. ARM64 used 4, 16 and 64 KiB. |
+| GNU Linux user-mode emulation | All seven shared reader and chain tests passed on each of ARM64, i686 and big-endian PowerPC. |
+
+The fixture-free command reported 43 passing Rust tests and a passing optimized C program on x86-64. The broader suites overlap. The seven-package run reported 558 passes including four optional checks that skipped unavailable host inputs. Three relocatable-file cases were rerun with Clang targeting arm64-apple-macos13, verifying the objects were actually built. The executor reported 135 passes on x86-64 and 137 under ARM64 emulation. Six release CLI tests passed.
+
+#### Runtime regressions exposed by the expanded corpus
+
+Build the seven execution cases excluded in the earlier run, using x86-64 thin images and the framework's versioned directory with its symlinks. Use the same release command above with both execution and typestate tests and remove all skip filters. Check the fixture paths in the output with `--nocapture`. The run passed all 111 results across the five selected suites including all 21 execution tests. This covers the Burdettie runtime on x86-64 Linux.
+
+- The previous thread-local variable (TLV) fixture could print a zero counter and exit successfully. The x86-64 Unix Rust thunk now preserves all seven extra integer registers specified by [LLVM's Darwin TLS convention](https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/llvm/lib/Target/X86/X86CallingConv.td#L1161). The fixture checks the values and printed `counter=43 flag=1`.
+- The x86-64 Objective-C trampoline looked up a method using the hidden structure result buffer as the receiver. Ordinary, Super and Super2 calls now share one argument frame and select the correct receiver slot. The assembly also built as a Mach-O object with Clang. A Rust regression exercises all six scalar and structure-return paths.
+- Even after the rectangle returned correctly, `NSStringFromRect` printed unrelated register values. Passing the existing C-layout CGRect as one Rust argument lets the compiler implement the platform ABI. The strengthened fixture failed twice on the old formatter and passed both cases with `{{10, 20}, {300, 400}}`.
+
+```sh
+cargo test --locked --offline -p objc-runtime --lib -- --test-threads=1
+cargo test --locked --offline --release -p cf-lite --lib nsvalue::tests -- --test-threads=1
+```
+
+The Objective-C library reported 220 passes and one existing ignored abort test. All 17 selected NSValue tests passed. The tests rely on process-global state, so run them serially. The affected crates passed Linux Clippy with the repository lint flags. The x86-64 fixture runs leave native ARM64 and translated Objective-C behavior open.
+
+A separate follow-up concerns relocatable object reports. `llvm-objdump-19 -r` on an ARM64 object referencing an external global identified GOT_LOAD_PAGE21 and GOT_LOAD_PAGEOFF12. The current CPU-independent type conversion labels those entries Branch24 and Arm64Branch26. The chained comparisons above apply to linked images. A separate change should use the target architecture and byte order to decode object-file relocations and check both against LLVM before changing those report labels.
+
+#### Cost of preflight and replay
+
+Use the same x86-64 release driver and domain setting as above. For each pointer density and run length, pin to logical CPU 1, warm up with three pairs and randomize the order of the two builds within each of 40 further pairs. For first-call timings, take one launch per fresh process. For reuse, run 101 launches in one process, discard the first five and take the median of the last 96. Every launch includes reset, one image and an exit-code check for 42. Times below are medians across processes in microseconds. The baseline is 5b7361e9.
+
+| Pointers | First, baseline | First, candidate | Warm, baseline | Warm, candidate | Warm Rust allocation bytes, baseline to candidate |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 7,121 | 7,387 | 156.56 | 158.84 | 378,990 to 379,278 |
+| 4,096 | 6,084 | 6,347 | 248.95 | 343.63 | 412,534 to 412,342 |
+
+The dense workload exposes the cost of validating every pointer and replaying the upstream iterator. The dense median rose 38.0% on reuse, close to the 37.1% rise measured before the two callback fixes. The final median paired candidate/control ratio was 1.376 with a 95% bootstrap interval of 1.343–1.463 (2,000 resamples). For one pointer the paired ratio was 1.008 with an interval of 0.952–1.039. The initial implementation stored one record per pointer and requested 739,478 bytes on the dense warm launch. Keeping a cursor per affected segment avoids that growth. These totals count bytes requested through Rust's allocator during a separate instrumented run. They do not measure peak live memory. Both ARM64 array sizes also returned 42 under Burdettie's interpreter.
+
+First-launch measurements vary with scheduling. Keep the preflight guarantee and measure representative workloads before changing defaults. This synthetic experiment measures Burdettie, with no Darling launch in the timing path.
 
 ### Decision
 
