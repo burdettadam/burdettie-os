@@ -6,6 +6,10 @@
 #undef NDEBUG
 #include <assert.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <sys/auxv.h>
+#include <unistd.h>
+#endif
 
 _Static_assert(sizeof(struct bm_table_v1) == 2056, "table size");
 _Static_assert(offsetof(struct bm_arch_v1, index) == 24, "row layout");
@@ -137,10 +141,28 @@ static void mapping(void) {
     assert(out[1].start == 1 && out[1].end == 2);
 }
 
+#ifdef __ANDROID__
+/* Let Bionic supply the page size. Compare it with the kernel's aux vector
+ * and use it to split a partial file page from an anonymous suffix. */
+static void android_pages(void) {
+    const long size = sysconf(_SC_PAGESIZE);
+    assert(size > 0 && (unsigned long)size == getauxval(AT_PAGESZ));
+    const uint64_t p = (uint64_t)size;
+    struct bm_request_v1 req = {p, 2*p - 1, 0, p - 1, p - 1, 0, p, 1};
+    struct bm_layout_v1 l;
+    assert(bm_layout_v1(&req, sizeof req, &l, sizeof l) == BM_OK);
+    assert(!l.copy && l.page_start == p && l.page_end == 3*p);
+    assert(l.zero_start == 2*p - 1 && l.zero_end == 2*p && l.anonymous_start == 2*p);
+}
+#endif
+
 int main(void) {
     candidates();
     inspect();
     limits();
     mapping();
+#ifdef __ANDROID__
+    android_pages();
+#endif
     return 0;
 }

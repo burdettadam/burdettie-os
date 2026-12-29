@@ -18,6 +18,18 @@ cargo clippy --all-targets --locked --offline -- -D warnings
 
 The C test uses synthetic records with an unaligned FAT64 prefix, a slice above 4 GiB, a big-endian PowerPC image, malformed commands, a caller-owned offset array, copy and direct layouts, and shared permissions. The harness keeps assertions active even with NDEBUG. It checks the mapped segment budget, the 32-bit address ceiling and output sentinels. Run this test against the actual release archive. Rust's unit-test harness links the standard library and cannot exercise the archive's startup constraints.
 
+## Android cross-check on Linux
+
+Install the Rust targets `x86_64-linux-android` and `aarch64-linux-android` and cache the workspace and standalone dependencies. Run from the repository root on x86-64 Linux with an extracted NDK. The local qualification used r29 and API 35.
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk-r29 scripts/qualify_macho_android.sh
+```
+
+This builds the parser and map checks and links the C harness to each release archive twice. It checks that all five functions survived optimization and that every ELF load segment has at least 16 KiB alignment. Supplying Clang's compiler runtime before the Rust archive lets the linker satisfy compiler helpers without a substitute unwinder.
+
+The command only builds and inspects files. In `crates/burdettie-macho-ffi/target/android-probes`, run `static-<target>` on a matching Linux kernel to exercise static Bionic. Run `abi-<target>` in matching Android user space to exercise the dynamic linker. Each should exit zero. The Android harness compares the page size from Bionic with the kernel auxiliary vector and checks the resulting partial-page and anonymous ranges. It does not issue guest mapping calls.
+
 ## Boundary
 
 Use [the header](include/burdettie_macho.h) from the same checkout as the library. Each entry point accepts borrowed buffers for one call. The caller guarantees valid storage, length, alignment, initialization of inputs, stable input bytes and non-overlap with writable outputs. The ABI checks sizes, counts, nulls, alignment and arithmetic. It cannot validate arbitrary foreign pointers. Discard output after any error.

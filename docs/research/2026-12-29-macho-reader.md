@@ -85,7 +85,7 @@ The new kernel permission check found that the executor left whole gaps between 
 | AArch64 Linux, QEMU system emulation | Each kernel passed 134 executor and 14 core tests plus GNU and musl C probes. The guests reported 4096 and 16384 bytes on Debian 6.12.117 and 65536 bytes on Ubuntu 6.8.0-31. These were kernel page sizes, with no page-size overrides. |
 | Legacy Linux, QEMU user emulation | On each of i686 and big-endian PowerPC, 14 release core tests, 3 shared parser tests, 3 raw ABI tests and the release C probe passed. This exercises host word size and byte order. It does not qualify Darling CPU emulation. |
 | Boundary checks | Miri with strict provenance passed the 14 core and 3 raw ABI tests on nightly-2026-02-20. The C11 probe passed with ASan and UBSan against an ASan-instrumented Rust archive on x86-64. Leak detection was disabled. |
-| Android | Cargo check passed for the core, parser, map and private archive on aarch64-linux-android and x86_64-linux-android. Bionic linkage, device mappings and execution remain untested. |
+| Android | Cargo check passed for the core, parser, map and private archive on aarch64-linux-android and x86_64-linux-android. See the later Android cross-check for Bionic linkage and static execution. |
 
 For the larger executor run, build thin x86-64 and ARM64 copies from the repository sources in simple_cli, constructor_test, return42, process_info, dylib_chain and weak_dylib. Use the earlier Zig and LLD settings, link return42 with entry _main, and preserve the install names, weak dependency and runpaths in scripts/build_fixtures.sh. Combine each matching pair using `llvm-lipo -create` at its normal fixture path. Run `cargo test --locked --offline -p macho-exec -- --test-threads=1`. The tests now select a thin slice before applying file offsets and verify its CPU before native or interpreted entry. A deliberately mismatched thin ARM64 input on x86-64 stopped at the assertion before native entry. Use separate thin inputs for the seven-package parser run.
 
@@ -99,6 +99,73 @@ In a local x86-64 Debian 6.12.117 VM the self-read succeeded and the unchanged e
 
 The ARM mapping tests exercise x86-64 subpage images on large-page hosts. Without x86-64 guest support, both builds refused seven such cases. With `DARLING_EMU_GUEST_X86_64=1`, the C control and local Rust adapter passed on all three kernels. These tests exercise loader mappings and metadata only. No Darling source, dependency pin, execution lifecycle, server or emulator backend was changed in this qualification.
 
+### Burdettie runtime and reader follow-up
+
+The control for this pass is [ca8c2bd](https://github.com/burdettadam/burdettie-os/commit/ca8c2bd7efff68c53ee5ed5621ba294da0ce1a90). This pass did not change the Darling checkout or its dependency pin. All builds, tests and emulated boots ran locally.
+
+| Reproducer | Control | Candidate |
+|---|---|---|
+| Alternate interpreted and native launches twice in one process, with one two-slice file | On x86-64 the native route received ARM64 and rejected the image | The interpreter returned 37 and native execution returned 42 in both rounds |
+| Compare each of the 18 thin inputs above with its universal slice | Even after removing the banner, all 18 full reports differed in exports, 16 in fixups and 16 in indirect symbols | All 18 pairs are byte-identical in both JSON modes and parse directly as JSON |
+| Native x86-64 return42 built with normal unwind metadata | SIGSEGV inside libgcc registration, before entry | Both thin and universal inputs return 42 across repeated launches |
+| Objective-C minimal fixture on x86-64 with LLD chained fixups | Class lookup failed when a file-backed address was offset by the image base again | The fixture registered Answer, called value and printed 42 |
+
+`macho-parse::parse_auto_with_slice` returns metadata together with the borrowed bytes that define its file offsets. A shared loader uses the existing native or ARM64 interpreter CPU rule. For a given CPU, the cache checks a digest of the complete file after every provider read. The miss path computes it once, selects once and retains only the selected image. Each caller still evaluates admission. The typestate loader permits cross-architecture inspection and checks all images before native initializers. ObjC metadata retains its relative interpretation when file-backed and now accepts an already mapped address as a fallback. This does not establish support for every pointer format or authenticated pointer.
+
+#### Linux unwind registration
+
+A diagnostic backtrace for the unmodified x86-64 fixture reached `__register_frame_info_bases` through `LinuxUnwindRegistry::register`. LLVM showed a 24-byte common information entry (CIE) with no frame description entry (FDE) or separate terminator. Rebuilding the same source without unwind metadata removed the failure on the control. The Linux registration interface gets a pointer with no length. See [GCC's end-of-table check](https://gnu.googlesource.com/gcc/+/a7bdb519ace49050d2c59c78829edfb216afef64/libgcc/unwind-dw2-fde.h#173).
+
+The executor bounds the sections to their mapped segments. The Linux backend uses [gimli 0.32.3](https://docs.rs/gimli/0.32.3/gimli/read/struct.EhFrame.html) to walk the bounded records and resolve FDE references. It skips tables without function entries and provides an explicit zero length after nonempty tables. Replacement, removal and drop now deregister the owned storage without separate pointer bookkeeping or manual Send/Sync implementations. A local probe ran 1,000 registration, replacement, removal and drop cycles with generated tables with and without terminators. Exception propagation and relocation of copied PC-relative records remain unqualified.
+
+Only platform-linux adds gimli, dual licensed MIT or Apache-2.0, with defaults off and the read feature. This adds one locked package and no transitive dependencies. The private host archive still links only the core, object and memchr as Rust dependencies. Across the 16 changed production Rust files, excluding inline test modules, blank lines and line comments, the count fell from 4,346 to 4,247. Source tests, the Android script and documentation add lines overall.
+
+#### Independent checks
+
+Run the earlier fixture-free reader command first. The additional checks below cover the CLI regression, address handling, Linux unwind tables, admission and the child process that alternates CPU routes. The native fixture suite is separate.
+
+```sh
+cargo test --locked --offline -p platform-linux --lib
+cargo test --locked --offline -p macho-objc --test detection_and_metadata_tests class_list_accepts
+cargo test --locked --offline --release -p macho-inspect
+BURDETTIE_DOMAIN_REWRITE=0 cargo test --locked --offline --release -p macho-runtime \
+    --lib --test runtime_admission_tests --test runtime_exit_lifecycle_tests -- --test-threads=1
+```
+
+The release runtime count was 104 across 62 library, 21 admission, 14 execution, one lifecycle and six typestate results. To reproduce the selected execution checks, use the x86-64 thin corpus at the fixture paths, including the simple_cli and constructor_test aliases, and the two-slice fat_binary/app. Build objc_minimal/main.m with Zig's Objective-C headers, non-ARC and blocks, and link with LLD and a local link-only libobjc stub for the fixture imports. No Apple runtime is needed. Include `--test typestate_tests --test runtime_exec_tests` before the argument separator. After the separator add `--skip runtime_tlv_basic --skip runtime_framework_style --skip runtime_dispatch_test --skip runtime_cf_bridging --skip runtime_struct_return`. Those seven cases were outside the generated corpus. Verify fixture presence as some tests return early.
+
+The updated shared reader suite passed under emulated ARM64, i686 and big-endian PowerPC. Both Linux unwind unit tests passed on x86-64 and under ARM64 emulation. The six changed crates passed Clippy on Linux with the repository's lint settings. The final rerun reported 553 passing results across the seven packages, 132 executor results on x86-64 and 135 under ARM64 emulation, six CLI tests and 33 fixture-free reader checks plus the release C probe. The suites overlap. Optional fixtures can be absent in the broad suites.
+
+#### Android boundary
+
+[The offline Android script](../../scripts/qualify_macho_android.sh) checks the parser and mapper, links both release archives against static and dynamic Bionic and inspects their ELF files. NDK r29 (29.0.14206865), API 35, produced four probes with all five C ABI functions retained and 16 KiB LOAD alignment. The dynamic executables require libc.so and libdl.so. Static Bionic returned zero on local QEMU Linux 6.12.117 kernels for x86-64 with 4 KiB pages and AArch64 with 4 and 16 KiB pages. This included checking Bionic's page size against the auxiliary vector and planning an anonymous suffix. The dynamic probes were link-tested only. Android linker execution, application packaging, device mapping and OS policy still require Android testing.
+
+#### Local measurements
+
+The release comparison used Rust 1.93.0, Linux 6.18.64, 4 KiB pages and one logical CPU of a Xeon Platinum 8573C. A small external Rust driver linked each revision's default-feature macho-runtime release library. It timed config creation and either `Loader::parse` or a full Burdettie call to `Runtime::load_and_run` or `load_and_run_interpreted`. Execution included reset for reuse, asserted one loaded image and required exit 42. Domain rewriting was off. Process creation and the external driver were outside the timer. Kernel file caches stayed warm.
+
+Three randomized trials each used 48 fresh processes per revision and workload after three warm-up pairs. Each process made 25 calls. The first measured the empty process cache, the next four warmed it and the final 20 measured reuse. Pooled results below have 144 first calls and 2,880 warm calls per row and revision. The time columns give median / p95 / median absolute deviation in microseconds. RSS is median peak KiB from wait4.
+
+| Workload | First call, control | First call, candidate | Warm, control | Warm, candidate | RSS, control to candidate |
+|---|---:|---:|---:|---:|---:|
+| Thin x86-64 parse | 283 / 2,839 / 59 | 254 / 2,532 / 47 | 8.64 / 21.16 / 0.05 | 8.55 / 15.43 / 0.05 | 4,628 to 4,512 |
+| Native x86-64, no unwind tables | 7,839 / 36,637 / 2,217 | 8,335 / 33,697 / 2,147 | 179.63 / 1,789 / 46.63 | 171.66 / 1,776 / 41.18 | 10,652 to 10,608 |
+| Universal, ARM64 interpreter | 8,805 / 33,994 / 2,205 | 8,195 / 34,300 / 2,327 | 369.08 / 2,569 / 113.64 | 354.93 / 2,647 / 105.32 | 11,696 to 11,648 |
+| Universal, native x86-64 | Wrong CPU | 7,901 / 26,047 / 2,003 | Wrong CPU | 210.48 / 1,922 / 52.20 | Candidate 10,518 |
+
+The native paired row used the same return42 source with `-fno-unwind-tables -fno-asynchronous-unwind-tables` on both sides because the normal control crashed. Its first-call median increased 6.3%. A separate balanced repeat used 160 randomized pairs each on logical CPUs 1 and 6, one call per fresh process. Median paired candidate/control ratios were 1.022 and 0.996. The respective 95% bootstrap intervals were 0.947–1.102 and 0.967–1.062 (2,000 resamples). Both include a 5% slowdown. Warm p95 also varied substantially across trials. Keep the performance gate open.
+
+Separate allocation-counting builds wrapped Rust's system allocator. A warm thin parse fell from 11 requests for 18,112 bytes to 10 for 9,248. An interpreted warm launch of the 33,440-byte universal file fell from 277 requests for 1,497,910 bytes to 275 for 1,464,462. These are cumulative requested bytes per call. The stripped driver grew by 1,024 bytes to 24,748,592 with unchanged ELF library requirements.
+
+For a separate C ABI measurement, the input was the two-slice simple_cli, with its ARM64 metadata already in memory. On each trial, discard 20 batches and measure 201 batches of 5,000 calls with the thread CPU clock. Across the three trials the median per operation ranged from 12–20 ns for candidates plus ARM64 choice, 420–1,867 ns for inspection and 143–639 ns for three layouts plus the protection union. These figures exclude I/O and mapping syscalls. They do not measure Darling startup.
+
+| Source-built input | SHA-256 |
+|---|---|
+| Thin x86-64 return42 | `824b66b1826362dfb344b47999d5590aa7e406234a6b6558100511da8311170d` |
+| Native comparison without unwind tables | `55dcb8879d4d09845362b642a4ace5bb0b62cae735b384411d0ec69d489d9b23` |
+| Universal return42 | `b40fd3f483b4def72188d731d969306240de6ea246b61e5795f0a2e3ad109bc0` |
+| Universal simple_cli | `a147b22da011409b89928fb16da093a86adf216114f39d0d2590ba619c86b5fa` |
+
 ### Decision
 
-Keep the adapter opt-in. The host experiments do not establish complete guest execution, a startup-time result, backend parity or native large-page support. Retain the C reference path until the matching rootless runtime, native ARM64 and legacy execution tests pass. Independent changes can then be proposed for FAT decoding, command validation and page planning in that order. Shared-cache adoption, Android support and changes to the execution lifecycle are outside this trial.
+Keep the adapter opt-in. The host experiments do not establish complete guest execution, a Darling startup-time result, backend parity or native large-page support. Retain the C reference path until the matching rootless runtime, native ARM64 and legacy execution tests pass. Independent changes can then be proposed for FAT decoding, command validation and page planning in that order. Shared-cache adoption, Android application support and changes to Darling’s execution lifecycle are outside this trial.
