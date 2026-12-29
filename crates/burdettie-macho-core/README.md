@@ -1,0 +1,26 @@
+# burdettie-macho-core
+
+Borrowed Mach-O metadata for Rust consumers. The crate performs no I/O and uses no project-authored unsafe code. It uses the low-level Mach-O views in [object](https://github.com/gimli-rs/object) with default features disabled. The public types are independent of object and of the Burdettie OS workspace.
+
+```rust
+use burdettie_macho_core::{Error, Image, Universal};
+
+fn inspect(file: &[u8], requested_cpu: u32) -> Result<Option<u32>, Error> {
+    let table = Universal::parse(file, file.len() as u64, 64)?;
+    let Some(row) = table.select(|row| (row.cpu == requested_cpu).then_some(0))? else {
+        return Ok(None);
+    };
+    let image = Image::parse(row.data(file)?)?;
+    for command in image.commands() {
+        let _kind = command?.kind();
+    }
+    Ok(Some(image.header().subtype))
+}
+```
+
+## Contracts
+
+- Universal accepts an unaligned table prefix and a separate file length. Supply a consumer-specific row limit. The strict selector validates every row and keeps the first minimum rank. Use candidates for per-row results and custom tie handling. CPU support and emulation policy belong to the consumer.
+- Image accepts a thin header plus its complete declared command area. Iterate commands to completion and propagate errors. Segment decoding and symbol traversal are opt-in. Supply the same complete thin slice when visiting symbols. Missing or invalid symbol names produce None.
+- File offsets are relative to the selected slice. Treat input bytes as immutable for the lifetime of all views. These are structural checks only. No signing, platform policy, execution admission, mapping, address placement or fixups are performed.
+- Test with `cargo test -p burdettie-macho-core --locked` from the workspace. The synthetic tests require no SDK. MIT or Apache-2.0 at your option.

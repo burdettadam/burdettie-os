@@ -440,6 +440,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
 
 [[package]]
+name = "burdettie-macho-core"
+version = "0.1.0"
+dependencies = [
+ "object",
+]
+
+[[package]]
 name = "burdettie-domain-map"
 version = "0.1.0"
 dependencies = [
@@ -2661,6 +2668,7 @@ dependencies = [
 name = "macho-parse"
 version = "0.1.0"
 dependencies = [
+ "burdettie-macho-core",
  "log",
  "macho-fixtures",
  "macho-objc",
@@ -2977,6 +2985,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915b1b472bc21c53464d6c8461c9d3af805ba1ef837e1cac254428f4a77177b1"
 dependencies = [
  "malloc_buf",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

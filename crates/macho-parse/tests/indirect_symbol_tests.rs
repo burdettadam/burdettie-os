@@ -374,16 +374,25 @@ fn system_ls_indirect_symbols() {
         eprintln!("SKIP: /bin/ls not readable");
         return;
     };
-    // /bin/ls may be a fat binary
-    let parsed = if macho_parse::is_fat(&data) {
-        macho_parse::parse_auto(&data, macho_types::header::CpuType::Arm64)
-            .or_else(|_| macho_parse::parse_auto(&data, macho_types::header::CpuType::X86_64))
+    // On Linux the host utility is ELF. Verify format rejection there.
+    if data.starts_with(b"\x7fELF") {
+        assert!(!macho_parse::is_fat(&data));
+        assert!(matches!(
+            parse(&data),
+            Err(macho_parse::ParseError::BadMagic { .. })
+        ));
+        return;
+    }
+    // Indirect offsets are relative to the selected slice.
+    let thin = if macho_parse::is_fat(&data) {
+        macho_parse::fat_slice_for_cpu(&data, macho_types::CpuType::Arm64)
+            .or_else(|_| macho_parse::fat_slice_for_cpu(&data, macho_types::CpuType::X86_64))
             .unwrap()
     } else {
-        parse(&data).unwrap()
+        &data
     };
-
-    let entries = resolve_indirect_symbols(&parsed, &data);
+    let parsed = parse(thin).unwrap();
+    let entries = resolve_indirect_symbols(&parsed, thin);
     // /bin/ls should have many indirect symbols
     assert!(
         entries.len() > 5,

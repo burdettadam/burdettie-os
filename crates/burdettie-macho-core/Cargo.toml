@@ -1,0 +1,11 @@
+[package]
+name = "burdettie-macho-core"
+description = "Borrowed Mach-O headers, universal candidates and load commands"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/burdettadam/burdettie-os"
+
+[dependencies]
+object = { version = "0.41.1", default-features = false, features = ["read_core", "macho", "unaligned"] }

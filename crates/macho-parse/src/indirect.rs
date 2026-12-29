@@ -38,20 +38,23 @@ pub fn read_indirect_symbol_table(
     indirectsymoff: u32,
     nindirectsyms: u32,
 ) -> Vec<u32> {
-    let off = indirectsymoff as usize;
-    let count = nindirectsyms as usize;
-    let end = off + count * 4;
-    if end > data.len() {
+    let Some(tail) = data.get(indirectsymoff as usize..) else {
         return Vec::new();
-    }
-
-    let mut result = Vec::with_capacity(count);
-    for i in 0..count {
-        let pos = off + i * 4;
-        let val = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        result.push(val);
-    }
-    result
+    };
+    let (words, _) = tail.as_chunks::<4>();
+    let Some(words) = words.get(..nindirectsyms as usize) else {
+        return Vec::new();
+    };
+    let swapped = matches!(
+        data.first_chunk().copied().map(u32::from_le_bytes),
+        Some(macho_types::header::MH_CIGAM | macho_types::header::MH_CIGAM_64)
+    );
+    let decode = if swapped {
+        u32::from_be_bytes
+    } else {
+        u32::from_le_bytes
+    };
+    words.iter().copied().map(decode).collect()
 }
 
 /// Cross-reference indirect symbol table entries with sections that use them.
@@ -101,21 +104,17 @@ pub fn resolve_indirect_symbols(
                         8
                     }
                 }
-                _ => 8, // pointer-sized slots (64-bit)
+                _ if parsed.header.is_64bit() => 8,
+                _ => 4,
             };
-            let n_entries = if entry_size > 0 {
-                sect.size as usize / entry_size
-            } else {
-                0
+            let n_entries = usize::try_from(sect.size / entry_size as u64).unwrap_or(usize::MAX);
+            let Some(slots) = indirect_table.get(start_idx..) else {
+                continue;
             };
-
-            for i in 0..n_entries {
-                let table_idx = start_idx + i;
-                if table_idx >= indirect_table.len() {
+            for (i, &raw_index) in slots.iter().take(n_entries).enumerate() {
+                let Some(slot_addr) = sect.addr.checked_add(i as u64 * entry_size as u64) else {
                     break;
-                }
-
-                let raw_index = indirect_table[table_idx];
+                };
                 let symbol_name = if raw_index == INDIRECT_SYMBOL_LOCAL {
                     "<local>".to_string()
                 } else if raw_index == INDIRECT_SYMBOL_ABS {
@@ -134,7 +133,7 @@ pub fn resolve_indirect_symbols(
                 result.push(IndirectSymbolEntry {
                     section: sect.sectname.clone(),
                     slot_index: i,
-                    slot_addr: sect.addr + (i * entry_size) as u64,
+                    slot_addr,
                     symbol_name,
                     raw_index,
                 });

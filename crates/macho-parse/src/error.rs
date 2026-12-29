@@ -31,6 +31,22 @@ pub enum ParseError {
     Other(String),
 }
 
+impl From<burdettie_macho_core::Error> for ParseError {
+    fn from(error: burdettie_macho_core::Error) -> Self {
+        use burdettie_macho_core::Error;
+        match error {
+            Error::BadMagic(magic) => Self::BadMagic { magic },
+            Error::Truncated { needed, available } => Self::UnexpectedEof {
+                offset: 0,
+                needed,
+                available,
+            },
+            Error::ShortCommand(size) => Self::LoadCommandTooSmall { size, min: 8 },
+            _ => Self::Other(error.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

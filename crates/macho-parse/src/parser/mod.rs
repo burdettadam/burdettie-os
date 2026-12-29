@@ -26,11 +26,20 @@ pub struct ParsedMachO {
 
 /// Parse a Mach-O binary from a byte slice.
 pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
-    let mut r = Reader::new(data);
-    let header = r.read_header()?;
-    let is_64 = header.is_64bit();
+    let image = burdettie_macho_core::Image::parse(data)?;
+    let h = image.header();
+    let header = MachHeader {
+        magic: h.magic,
+        cpu_type: h.cpu.into(),
+        cpu_subtype: h.subtype,
+        file_type: h.file_type.into(),
+        num_commands: h.count,
+        size_of_commands: h.command_bytes,
+        flags: macho_types::header::MachFlags::from_bits_truncate(h.flags),
+        reserved: h.reserved,
+    };
 
-    let mut commands = Vec::with_capacity(header.num_commands as usize);
+    let mut commands = Vec::new();
     let mut segments = Vec::new();
     let mut sections_all = Vec::new();
     let mut dylibs = Vec::new();
@@ -40,35 +49,17 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
     let mut symbols = None;
     let mut cs_off_size: Option<(u32, u32)> = None;
 
-    for _ in 0..header.num_commands {
-        let cmd_start = r.pos;
-        let cmd_raw = r.read_u32()?;
-        let cmd_size = r.read_u32()?;
-
-        if cmd_size < 8 {
-            return Err(ParseError::LoadCommandTooSmall {
-                size: cmd_size,
-                min: 8,
-            });
-        }
-
-        let cmd_type = LoadCommandType::from(cmd_raw);
-        let payload_end = cmd_start + cmd_size as usize;
-
+    for command in image.commands() {
+        let command = command?;
+        let cmd_type = LoadCommandType::from(command.kind());
+        let payload_end = command.bytes().len();
+        let cmd_size = command.size();
+        let mut r = Reader::new(command.bytes(), h.big_endian);
+        r.pos = 8;
         let payload = match cmd_type {
-            LoadCommandType::Segment64 => {
-                let seg = r.read_segment_64()?;
-                for s in &seg.sections {
-                    sections_all.push(s.clone());
-                }
-                segments.push(seg.clone());
-                LoadCommandPayload::Segment(seg)
-            }
-            LoadCommandType::Segment => {
-                let seg = r.read_segment_32()?;
-                for s in &seg.sections {
-                    sections_all.push(s.clone());
-                }
+            LoadCommandType::Segment64 | LoadCommandType::Segment => {
+                let seg = reader::segment(&command.segment()?)?;
+                sections_all.extend_from_slice(&seg.sections);
                 segments.push(seg.clone());
                 LoadCommandPayload::Segment(seg)
             }
@@ -78,10 +69,17 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
                 let str_off = r.read_u32()?;
                 let str_size = r.read_u32()?;
 
-                // Parse the symbol table from raw data
-                symbols = Some(parse_symbol_table(
-                    data, sym_off, nsyms, str_off, str_size, is_64,
-                )?);
+                let mut entries = Vec::new();
+                command.visit_symbols(data, |sym| {
+                    entries.push(Symbol {
+                        name: String::from_utf8_lossy(sym.name.unwrap_or_default()).into_owned(),
+                        sym_type: SymbolType::from_ntype(sym.kind),
+                        section_index: sym.section,
+                        desc: sym.desc,
+                        value: sym.value,
+                    })
+                })?;
+                symbols = Some(SymbolTable { symbols: entries });
 
                 LoadCommandPayload::Symtab {
                     sym_off,
@@ -96,7 +94,7 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
             | LoadCommandType::ReexportDylib
             | LoadCommandType::LazyLoadDylib
             | LoadCommandType::LoadUpwardDylib => {
-                let dref = r.read_dylib_ref(cmd_start)?;
+                let dref = r.read_dylib_ref()?;
                 // All dylib-loading commands contribute to the ordinal table
                 // (LC_ID_DYLIB does not — it identifies this dylib itself).
                 match cmd_type {
@@ -119,11 +117,11 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
                 }
             }
             LoadCommandType::LoadDylinker => {
-                let name = r.read_lc_string(cmd_start)?;
+                let name = r.read_lc_string()?;
                 LoadCommandPayload::LoadDylinker { name }
             }
             LoadCommandType::Rpath => {
-                let path = r.read_lc_string(cmd_start)?;
+                let path = r.read_lc_string()?;
                 rpaths.push(path.clone());
                 LoadCommandPayload::Rpath { path }
             }
@@ -252,10 +250,11 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
                         available: state.len().saturating_sub(pc_offset),
                     });
                 };
+                let mut pc = Reader::new(pc, h.big_endian);
                 let entry_address = if width == 8 {
-                    u64::from_le_bytes([pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7]])
+                    pc.read_u64()?
                 } else {
-                    u64::from(u32::from_le_bytes([pc[0], pc[1], pc[2], pc[3]]))
+                    u64::from(pc.read_u32()?)
                 };
                 entry = Some(EntryPoint::UnixThread { entry_address });
                 LoadCommandPayload::UnixThread { entry_address }
@@ -269,7 +268,7 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
                 LoadCommandPayload::VersionMin { version, sdk }
             }
             LoadCommandType::DyldEnvironment => {
-                let name = r.read_lc_string(cmd_start)?;
+                let name = r.read_lc_string()?;
                 LoadCommandPayload::DyldEnvironment { name }
             }
             LoadCommandType::SourceVersion => {
@@ -313,9 +312,6 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
             }
         };
 
-        // Advance reader to the end of this command regardless.
-        r.pos = payload_end;
-
         commands.push(LoadCommand {
             cmd: cmd_type,
             cmd_size,
@@ -326,8 +322,10 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
     // Parse code signature if LC_CODE_SIGNATURE was found
     let code_signature = if let Some((cs_off, cs_size)) = cs_off_size {
         let cs_start = cs_off as usize;
-        let cs_end = cs_start + cs_size as usize;
-        if cs_end <= data.len() {
+        if let Some(cs_end) = cs_start
+            .checked_add(cs_size as usize)
+            .filter(|&n| n <= data.len())
+        {
             match crate::codesig::parse_code_signature(&data[cs_start..cs_end]) {
                 Ok(cs) => Some(cs),
                 Err(e) => {
@@ -355,64 +353,3 @@ pub fn parse(data: &[u8]) -> Result<ParsedMachO, ParseError> {
         code_signature,
     })
 }
-
-fn parse_symbol_table(
-    data: &[u8],
-    sym_off: u32,
-    nsyms: u32,
-    str_off: u32,
-    str_size: u32,
-    is_64: bool,
-) -> Result<SymbolTable, ParseError> {
-    let entry_size = if is_64 { 16usize } else { 12usize };
-    let sym_start = sym_off as usize;
-    let sym_end = sym_start + (nsyms as usize) * entry_size;
-    let str_start = str_off as usize;
-    let str_end = str_start + str_size as usize;
-
-    if sym_end > data.len() || str_end > data.len() {
-        return Err(ParseError::UnexpectedEof {
-            offset: sym_start,
-            needed: sym_end - sym_start,
-            available: data.len().saturating_sub(sym_start),
-        });
-    }
-
-    let str_table = &data[str_start..str_end];
-    let mut symbols = Vec::with_capacity(nsyms as usize);
-
-    let mut r = Reader::new(&data[sym_start..sym_end]);
-    for _ in 0..nsyms {
-        let str_index = r.read_u32()? as usize;
-        let n_type = r.read_u8()?;
-        let n_sect = r.read_u8()?;
-        let n_desc = r.read_u16()?;
-        let n_value = if is_64 {
-            r.read_u64()?
-        } else {
-            u64::from(r.read_u32()?)
-        };
-
-        let name = if str_index < str_table.len() {
-            let end = str_table[str_index..]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(str_table.len() - str_index);
-            String::from_utf8_lossy(&str_table[str_index..str_index + end]).into_owned()
-        } else {
-            String::new()
-        };
-
-        symbols.push(Symbol {
-            name,
-            sym_type: SymbolType::from_ntype(n_type),
-            section_index: n_sect,
-            desc: n_desc,
-            value: n_value,
-        });
-    }
-
-    Ok(SymbolTable { symbols })
-}
-
-// ── Byte reader ──────────────────────────────────────────────────────

@@ -149,13 +149,13 @@ pub fn parse_binds(data: &[u8], bind_off: u32, bind_size: u32, is_lazy: bool) ->
                 dylib_ordinal = i64::from(immediate);
             }
             BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
-                dylib_ordinal = read_uleb128(stream, &mut pos) as i64;
+                dylib_ordinal = read_uleb128(stream, &mut pos).cast_signed();
             }
             BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => {
                 if immediate == 0 {
                     dylib_ordinal = 0;
                 } else {
-                    dylib_ordinal = i64::from((0xF0 | immediate) as i8);
+                    dylib_ordinal = i64::from((0xF0 | immediate).cast_signed());
                 }
             }
             BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
@@ -318,15 +318,15 @@ pub fn parse_chained_fixups(
         ]);
         let _max_valid_pointer =
             u32::from_le_bytes([buf[abs + 16], buf[abs + 17], buf[abs + 18], buf[abs + 19]]);
-        let page_count = u16::from_le_bytes([buf[abs + 20], buf[abs + 21]]) as usize;
+        let page_count = u16::from_le_bytes([buf[abs + 20], buf[abs + 21]]);
 
         let page_starts_base = abs + 22;
-        if page_starts_base + page_count * 2 > buf.len() {
+        if usize::from(page_count) * 2 > buf.len() - page_starts_base {
             continue;
         }
 
         for page_i in 0..page_count {
-            let ps_off = page_starts_base + page_i * 2;
+            let ps_off = page_starts_base + usize::from(page_i) * 2;
             let page_start = u16::from_le_bytes([buf[ps_off], buf[ps_off + 1]]);
 
             if page_start == 0xFFFF {
@@ -335,7 +335,7 @@ pub fn parse_chained_fixups(
 
             fixups.push(ChainedFixup::Rebase {
                 segment_index: seg_i,
-                page_offset: u32::from(page_start) + (page_i as u32 * u32::from(page_size)),
+                page_offset: u32::from(page_start) + (u32::from(page_i) * u32::from(page_size)),
                 target: 0,
             });
         }
