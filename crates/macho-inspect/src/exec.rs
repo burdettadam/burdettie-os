@@ -8,7 +8,7 @@ use macho_exec::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use macho_objc::parse_objc_metadata;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use macho_parse::{parse, ParsedMachO};
+use macho_parse::{parse_auto_with_slice, ParsedMachO};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn inherited_environment() -> Vec<(String, String)> {
@@ -73,30 +73,19 @@ pub fn print_exec(
                 continue;
             }
         };
-        // Parse to get sub-dependencies before loading (handle fat binaries)
-        let (sub_parsed, dylib_data) = if macho_parse::is_fat(&dylib_data) {
-            let preferred = parsed.header.cpu_type;
-            match macho_parse::parse_auto(&dylib_data, preferred) {
-                Ok(p) => {
-                    let slice = macho_parse::fat_slice_for_cpu(&dylib_data, preferred)
-                        .map(|s| s.to_vec())
-                        .unwrap_or(dylib_data);
-                    (p, slice)
-                }
+        let (sub_parsed, selected) =
+            match parse_auto_with_slice(&dylib_data, parsed.header.cpu_type) {
+                Ok(image) => image,
                 Err(e) => {
-                    println!("  [warn] parse fat {install_name} failed: {e}");
+                    let kind = if macho_parse::is_fat(&dylib_data) {
+                        "fat "
+                    } else {
+                        ""
+                    };
+                    println!("  [warn] parse {kind}{install_name} failed: {e}");
                     continue;
                 }
-            }
-        } else {
-            match parse(&dylib_data) {
-                Ok(p) => (p, dylib_data),
-                Err(e) => {
-                    println!("  [warn] parse {install_name} failed: {e}");
-                    continue;
-                }
-            }
-        };
+            };
         let sub_rpaths = sub_parsed.rpaths.clone();
         let sub_loader_dir = path.parent().unwrap_or(binary_dir).to_path_buf();
         for sub_dlib in &sub_parsed.dylibs {
@@ -114,7 +103,7 @@ pub fn print_exec(
         match registry.load_preparsed(
             &install_name,
             std::sync::Arc::new(sub_parsed),
-            std::sync::Arc::from(dylib_data),
+            std::sync::Arc::from(selected),
         ) {
             Ok(_) => println!("  Loaded {install_name} ({})", path.display()),
             Err(e) => println!("  [warn] load {install_name} failed: {e}"),
@@ -125,7 +114,7 @@ pub fn print_exec(
     let app_idx = match registry.load_preparsed(
         "__main__",
         std::sync::Arc::new(parsed.clone()),
-        std::sync::Arc::from(data.to_vec()),
+        std::sync::Arc::from(data),
     ) {
         Ok(idx) => idx,
         Err(e) => {

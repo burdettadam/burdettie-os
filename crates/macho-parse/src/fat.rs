@@ -80,10 +80,20 @@ pub fn fat_slice_for_cpu_subtype(
 /// If the data is a fat binary, extracts the slice for `preferred_cpu` and parses it.
 /// If the data is a thin Mach-O, parses it directly (ignoring `preferred_cpu`).
 pub fn parse_auto(data: &[u8], preferred_cpu: CpuType) -> Result<crate::ParsedMachO, ParseError> {
-    if is_fat(data) {
-        let slice = fat_slice_for_cpu(data, preferred_cpu)?;
-        crate::parse(slice)
+    parse_auto_with_slice(data, preferred_cpu).map(|(parsed, _)| parsed)
+}
+
+/// Parse once and borrow the exact thin bytes used by the parser. Resolve
+/// file offsets against this slice, never against the outer FAT container.
+/// As in `parse_auto`, the preference applies only to universal files.
+pub fn parse_auto_with_slice(
+    data: &[u8],
+    preferred_cpu: CpuType,
+) -> Result<(crate::ParsedMachO, &[u8]), ParseError> {
+    let selected = if is_fat(data) {
+        fat_slice_for_cpu(data, preferred_cpu)?
     } else {
-        crate::parse(data)
-    }
+        data
+    };
+    Ok((crate::parse(selected)?, selected))
 }

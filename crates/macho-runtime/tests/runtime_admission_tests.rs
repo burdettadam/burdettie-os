@@ -297,6 +297,37 @@ fn permissive_admission_is_not_reported_as_evaluated() {
 }
 
 #[test]
+fn typestate_can_map_foreign_metadata_but_cannot_initialize_it() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = FixtureDirectory::new();
+    let main = directory.0.join("foreign");
+    let mut bytes = image(2, &[]);
+    if cfg!(target_arch = "aarch64") {
+        bytes[4..8].copy_from_slice(&0x0100_0007_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    }
+    std::fs::write(&main, bytes).unwrap();
+    let protected = Loader::parse(&main, RuntimeConfig::permissive(&main))
+        .unwrap()
+        .check_security()
+        .unwrap()
+        .map_images()
+        .unwrap()
+        .apply_fixups()
+        .unwrap()
+        .register_objc()
+        .unwrap()
+        .protect()
+        .unwrap();
+    assert!(matches!(
+        protected.initialize(),
+        Err(RuntimeError::LifecycleUnsupported { .. })
+    ));
+}
+
+#[test]
 fn cached_main_bytes_do_not_cache_an_allow_decision() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let directory = FixtureDirectory::new();

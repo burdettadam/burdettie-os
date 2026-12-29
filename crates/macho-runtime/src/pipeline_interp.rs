@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
 use macho_exec::{DataSymbolStore, ImageRegistry, StubResolver};
 
@@ -9,8 +10,7 @@ use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::platform_adapters::{
-    ProviderAllocator, ProviderHasher, ProviderHostSymbols, ProviderThreading,
-    ProviderUnwindRegistry,
+    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
 };
 use crate::resolver::CompositeResolver;
 use crate::tracer::RuntimeTracer;
@@ -25,51 +25,11 @@ pub(super) fn run_interpreted(
     binary_path: &Path,
     config: &RuntimeConfig,
 ) -> Result<RuntimeResult, RuntimeError> {
-    // Initialize platform hasher for code signature verification.
-    macho_parse::set_platform_hasher(std::sync::Arc::new(ProviderHasher::new(
-        config.platform.clone(),
-    )));
-
-    // Read current source bytes before consulting the cache. Reuse is permitted
-    // only when their digest matches the cached complete executable revision.
-    let source_data = config
-        .platform
-        .fs()
-        .read(binary_path)
-        .map_err(|e| RuntimeError::Io {
-            path: binary_path.to_path_buf(),
-            source: e,
-        })?;
-    let source_data: std::sync::Arc<[u8]> = std::sync::Arc::from(source_data);
-    let (main_data, arc_parsed) = if let Some(cached) =
-        crate::parse_cache::lookup(binary_path, &source_data)
-    {
-        cached
-    } else {
-        let parsed_result = macho_parse::parse_auto(&source_data, macho_types::CpuType::Arm64)?;
-        let main_data: std::sync::Arc<[u8]> = if macho_parse::is_fat(&source_data) {
-            let slice = macho_parse::fat_slice_for_cpu(&source_data, macho_types::CpuType::Arm64)?;
-            std::sync::Arc::from(slice)
-        } else {
-            source_data.clone()
-        };
-        let arc_parsed = std::sync::Arc::new(parsed_result);
-        let canonical = binary_path
-            .canonicalize()
-            .unwrap_or_else(|_| binary_path.to_path_buf());
-        crate::parse_cache::insert_both(
-            binary_path,
-            canonical,
-            &source_data,
-            main_data.clone(),
-            arc_parsed.clone(),
-        );
-        (main_data, arc_parsed)
-    };
-
+    let route = ExitRoute::Arm64Interpreter;
+    let (main, _) = crate::parse_cache::load_main(binary_path, config, route)?;
     // 3. Apply the same admission policy as native execution before any
     // shim setup, dependency loading, or guest initializer can run.
-    let security_report = crate::security::evaluate_security(&arc_parsed, binary_path, config)?;
+    let security_report = crate::security::evaluate_security(&main.parsed, binary_path, config)?;
 
     // 4. Build shim table
     let shim_config = ShimConfig {
@@ -145,23 +105,20 @@ pub(super) fn run_interpreted(
     }
 
     let _dep_stats = loader::load_dependencies(
-        &arc_parsed,
+        &main.parsed,
         &mut registry,
         binary_dir,
         config.platform.fs(),
         config,
     )?;
-    let app_idx = registry.load_preparsed("__main__", arc_parsed, main_data)?;
+    let app_idx = registry.load_preparsed("__main__", main.parsed, main.data)?;
 
     // 7. Apply fixups
     registry.apply_all_fixups(&composite)?;
 
     // The lifetime guard outlives +load/main and every cleanup subcall, and
     // discards registrations on all failure paths before images are unmapped.
-    let exit_scope = crate::exit_lifecycle::enter_launch(
-        &registry,
-        libsystem_shims::exit_registry::ExitRoute::Arm64Interpreter,
-    )?;
+    let exit_scope = crate::exit_lifecycle::enter_launch(&registry, route)?;
 
     // 7.5. ObjC registration (phases A–E, no event tracing on interpreted path)
     if config.shim_set.objc {

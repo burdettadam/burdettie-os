@@ -250,24 +250,24 @@ fn main() {
         }
     };
 
-    let (parsed, effective_data) = if macho_parse::is_fat(&data) {
+    // All file offsets below are relative to the image that was parsed.
+    let (parsed, data) = if macho_parse::is_fat(&data) {
         let fat = macho_parse::parse_fat(&data).unwrap_or_else(|e| {
             eprintln!("error: failed to parse fat header: {e}");
             std::process::exit(1);
         });
         let preferred = cli.cpu.unwrap_or_else(|| best_default_cpu(&fat));
-        println!(
-            "Fat/universal binary detected — selecting {:?} slice",
-            preferred
-        );
-        println!(
-            "  Architectures: {}",
-            fat.arches
-                .iter()
-                .map(|a| format!("{:?}", a.cpu_type))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        if !cli.json && !cli.json_full {
+            println!("Fat/universal binary detected — selecting {preferred:?} slice");
+            println!(
+                "  Architectures: {}",
+                fat.arches
+                    .iter()
+                    .map(|a| format!("{:?}", a.cpu_type))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let slice = macho_parse::fat_slice_for_cpu(&data, preferred).unwrap_or_else(|e| {
             eprintln!("error: failed to extract {:?} slice: {e}", preferred);
             std::process::exit(1);
@@ -279,7 +279,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        (parsed, std::borrow::Cow::Owned(slice.to_vec()))
+        (parsed, slice)
     } else {
         let parsed = match parse(&data) {
             Ok(p) => p,
@@ -288,7 +288,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        (parsed, std::borrow::Cow::Borrowed(data.as_slice()))
+        (parsed, data.as_slice())
     };
 
     let abs_path = fs::canonicalize(&cli.path).unwrap_or_else(|_| cli.path.clone());
@@ -301,26 +301,26 @@ fn main() {
             ));
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        exec::print_exec(&parsed, &effective_data, &abs_path, &cli.exec_args);
+        exec::print_exec(&parsed, data, &abs_path, &cli.exec_args);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             eprintln!("error: --exec is only supported on macOS and Linux");
             std::process::exit(1);
         }
     } else if cli.why_failed {
-        why_failed::print_why_failed(&parsed, &abs_path, &data);
+        why_failed::print_why_failed(&parsed, &abs_path, data);
     } else if cli.plan {
-        print_info::print_plan(&parsed, &abs_path, &data);
+        print_info::print_plan(&parsed, &abs_path, data);
     } else if cli.resolve {
         print_info::print_resolve(&parsed, &abs_path);
     } else if cli.json_full {
-        print_json_full(&parsed, &data, &effective_data);
+        print_json_full(&parsed, data);
     } else if cli.json {
         print_json(&parsed);
     } else {
-        let fixups = extract_fixups(&parsed, &data);
-        let exports = extract_exports(&parsed, &data);
-        print_text::print_text(&parsed, &data, &fixups, &exports);
+        let fixups = extract_fixups(&parsed, data);
+        let exports = extract_exports(&parsed, data);
+        print_text::print_text(&parsed, data, &fixups, &exports);
     }
 
     if cli.symbols {
@@ -328,11 +328,11 @@ fn main() {
     }
 
     if cli.indirect {
-        print_text::print_indirect(&parsed, &data);
+        print_text::print_indirect(&parsed, data);
     }
 
     if cli.selrefs {
-        let meta = macho_objc::parse_objc_metadata(&parsed, &data);
+        let meta = macho_objc::parse_objc_metadata(&parsed, data);
         if meta.selectors.is_empty() {
             println!("\n=== ObjC Selectors ===");
             println!("  (none)");
@@ -345,7 +345,7 @@ fn main() {
     }
 
     if cli.tlv {
-        let descriptors = macho_parse::parse_tlv_descriptors(&parsed, &effective_data);
+        let descriptors = macho_parse::parse_tlv_descriptors(&parsed, data);
         if descriptors.is_empty() {
             println!("\n=== TLV Descriptors ===");
             println!("  (none)");
@@ -361,11 +361,11 @@ fn main() {
     }
 
     if cli.codesig {
-        print_info::print_codesig(&parsed, &effective_data);
+        print_info::print_codesig(&parsed, data);
     }
 
     if cli.relocs {
-        let relocs = macho_parse::parse_relocations(&parsed, &effective_data);
+        let relocs = macho_parse::parse_relocations(&parsed, data);
         if relocs.is_empty() {
             println!("\n=== Relocation Entries ===");
             println!("  (none)");
@@ -395,7 +395,7 @@ fn main() {
     }
 
     if cli.funcs {
-        let starts = macho_parse::parse_function_starts(&parsed, &effective_data);
+        let starts = macho_parse::parse_function_starts(&parsed, data);
         println!("\n=== Function Starts ({}) ===", starts.len());
         for (i, addr) in starts.iter().enumerate() {
             println!("  [{i:3}] {addr:#x}");
@@ -403,7 +403,7 @@ fn main() {
     }
 
     if cli.data_in_code {
-        let entries = macho_parse::parse_data_in_code(&parsed, &effective_data);
+        let entries = macho_parse::parse_data_in_code(&parsed, data);
         if entries.is_empty() {
             println!("\n=== Data-in-Code ===");
             println!("  (none)");
@@ -419,7 +419,7 @@ fn main() {
     }
 
     if cli.strings {
-        let sections = macho_parse::extract_cstrings(&parsed, &effective_data);
+        let sections = macho_parse::extract_cstrings(&parsed, data);
         if sections.is_empty() {
             println!("\n=== C-Strings ===");
             println!("  (none)");
@@ -441,7 +441,7 @@ fn main() {
     }
 
     if cli.rebase {
-        let fixups = extract_fixups(&parsed, &effective_data);
+        let fixups = extract_fixups(&parsed, data);
         if fixups.rebases.is_empty() {
             println!("\n=== Rebase Entries ===");
             println!("  (none)");
@@ -457,7 +457,7 @@ fn main() {
     }
 
     if cli.security {
-        print_info::print_security(&parsed, &cli.path, &data);
+        print_info::print_security(&parsed, &cli.path, data);
     }
 }
 
@@ -473,8 +473,8 @@ fn print_json(parsed: &ParsedMachO) {
 
 /// Comprehensive JSON report including all parsed data.
 #[derive(Serialize)]
-struct JsonReport {
-    parsed: ParsedMachO,
+struct JsonReport<'a> {
+    parsed: &'a ParsedMachO,
     fixups: Fixups,
     exports: Vec<ExportedSymbol>,
     objc: macho_objc::ObjcMetadata,
@@ -486,23 +486,23 @@ struct JsonReport {
     data_in_code: Vec<macho_types::DataInCodeEntry>,
 }
 
-fn print_json_full(parsed: &ParsedMachO, data: &[u8], effective_data: &[u8]) {
+fn print_json_full(parsed: &ParsedMachO, data: &[u8]) {
     let fixups = extract_fixups(parsed, data);
     let exports = extract_exports(parsed, data);
     let objc = macho_objc::parse_objc_metadata(parsed, data);
-    let function_starts = macho_parse::parse_function_starts(parsed, effective_data);
-    let tlv_descriptors = macho_parse::parse_tlv_descriptors(parsed, effective_data);
+    let function_starts = macho_parse::parse_function_starts(parsed, data);
+    let tlv_descriptors = macho_parse::parse_tlv_descriptors(parsed, data);
     let indirect_symbols = macho_parse::resolve_indirect_symbols(parsed, data);
     let entitlement_keys = parsed
         .code_signature
         .as_ref()
         .map(|cs| cs.entitlement_keys())
         .unwrap_or_default();
-    let relocations = macho_parse::parse_relocations(parsed, effective_data);
-    let data_in_code = macho_parse::parse_data_in_code(parsed, effective_data);
+    let relocations = macho_parse::parse_relocations(parsed, data);
+    let data_in_code = macho_parse::parse_data_in_code(parsed, data);
 
     let report = JsonReport {
-        parsed: parsed.clone(),
+        parsed,
         fixups,
         exports,
         objc,

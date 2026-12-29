@@ -3,17 +3,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
 use macho_exec::{DataSymbolStore, ImageRegistry, StubResolver};
-use macho_parse::ParsedMachO;
 
 use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
-use crate::parse_cache::{insert_both, lookup};
+use crate::parse_cache::load_main;
 use crate::platform_adapters::{
-    ProviderAllocator, ProviderHasher, ProviderHostSymbols, ProviderThreading,
-    ProviderUnwindRegistry,
+    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
 };
 use crate::tracer::{EventKind, RuntimeTracer};
 use crate::{loader, security};
@@ -23,86 +22,22 @@ use super::{Checked, Loader, LoaderInner, Mapped, Parsed};
 // ── Phase 1: Parse ──────────────────────────────────────────────────
 
 impl Loader<Parsed> {
-    /// Read and parse a Mach-O binary (handles fat binaries).
+    /// Read and parse a Mach-O binary, preferring the native CPU in a universal file.
     ///
-    /// Results are cached per binary path: subsequent calls for the same
-    /// path skip file I/O and re-parsing, returning Arc clones instead.
-    pub fn parse(binary_path: &Path, config: RuntimeConfig) -> Result<Self, RuntimeError> {
-        let mut config = config;
-        macho_parse::set_platform_hasher(Arc::new(ProviderHasher::new(config.platform.clone())));
+    /// Re-read the source on each invocation. A matching full-file digest
+    /// allows reuse of the immutable thin image and its parsed metadata.
+    pub fn parse(binary_path: &Path, mut config: RuntimeConfig) -> Result<Self, RuntimeError> {
         let tracer = config.tracer.take().unwrap_or_else(RuntimeTracer::disabled);
-
-        // Read the current source revision before consulting the parse cache.
-        // Cached metadata is reusable only when these exact bytes match its digest.
-        let source_data = config
-            .platform
-            .fs()
-            .read(binary_path)
-            .map_err(|e| RuntimeError::Io {
-                path: binary_path.to_path_buf(),
-                source: e,
-            })?;
-        let source_data: Arc<[u8]> = Arc::from(source_data);
-
-        if let Some((main_data, parsed)) = lookup(binary_path, &source_data) {
-            tracer.record(
-                EventKind::Pipeline,
-                format!(
-                    "parsed {} (cached: {} segments, {} commands)",
-                    binary_path.display(),
-                    parsed.segments.len(),
-                    parsed.commands.len(),
-                ),
-            );
-            return Ok(Loader {
-                inner: LoaderInner {
-                    binary_path: binary_path.to_path_buf(),
-                    config,
-                    tracer,
-                    parsed,
-                    main_data,
-                    security_report: None,
-                    ctx: None,
-                    host_symbols: None,
-                    stub_resolver: None,
-                    registry: None,
-                    app_idx: 0,
-                    initializers_run: 0,
-                },
-                _phase: PhantomData,
-            });
-        }
-
-        let parsed_result = macho_parse::parse_auto(&source_data, macho_types::CpuType::Arm64)?;
+        let (main, cached) = load_main(binary_path, &config, ExitRoute::Native)?;
+        let cache_label = if cached { "cached: " } else { "" };
         tracer.record(
             EventKind::Pipeline,
             format!(
-                "parsed {} ({} segments, {} commands)",
+                "parsed {} ({cache_label}{} segments, {} commands)",
                 binary_path.display(),
-                parsed_result.segments.len(),
-                parsed_result.commands.len(),
+                main.parsed.segments.len(),
+                main.parsed.commands.len(),
             ),
-        );
-
-        // Keep complete source bytes for the cache digest; map only the
-        // selected architecture slice for a universal/fat executable.
-        let main_data: Arc<[u8]> = if macho_parse::is_fat(&source_data) {
-            let slice = macho_parse::fat_slice_for_cpu(&source_data, macho_types::CpuType::Arm64)?;
-            Arc::from(slice)
-        } else {
-            source_data.clone()
-        };
-        let parsed: Arc<ParsedMachO> = Arc::new(parsed_result);
-
-        let canonical = binary_path
-            .canonicalize()
-            .unwrap_or_else(|_| binary_path.to_path_buf());
-        insert_both(
-            binary_path,
-            canonical,
-            &source_data,
-            main_data.clone(),
-            parsed.clone(),
         );
 
         Ok(Loader {
@@ -110,8 +45,8 @@ impl Loader<Parsed> {
                 binary_path: binary_path.to_path_buf(),
                 config,
                 tracer,
-                parsed,
-                main_data,
+                parsed: main.parsed,
+                main_data: main.data,
                 security_report: None,
                 ctx: None,
                 host_symbols: None,

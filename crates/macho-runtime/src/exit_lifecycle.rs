@@ -16,18 +16,18 @@ use crate::RuntimeError;
 #[path = "exit_lifecycle_tests.rs"]
 mod tests;
 
-/// Borrow the complete fixed image set, before any guest initializer runs.
-/// Dynamic image unloading and guest-thread ownership are not supported here.
-pub(crate) fn enter_launch(
-    images: &ImageRegistry,
-    route: ExitRoute,
-) -> Result<LaunchExitScope<'_>, RuntimeError> {
-    let expected = match route {
+/// Use the same CPU for universal selection and the final pre-entry check.
+pub(crate) fn route_cpu(route: ExitRoute) -> Option<CpuType> {
+    match route {
         ExitRoute::Arm64Interpreter => Some(CpuType::Arm64),
         ExitRoute::Native if cfg!(target_arch = "aarch64") => Some(CpuType::Arm64),
         ExitRoute::Native if cfg!(target_arch = "x86_64") => Some(CpuType::X86_64),
         ExitRoute::Native => None,
-    };
+    }
+}
+
+pub(crate) fn validate_cpus(images: &ImageRegistry, route: ExitRoute) -> Result<(), RuntimeError> {
+    let expected = route_cpu(route);
     for image in images.images() {
         if Some(image.parsed.header.cpu_type) != expected {
             return Err(RuntimeError::LifecycleUnsupported {
@@ -38,6 +38,16 @@ pub(crate) fn enter_launch(
             });
         }
     }
+    Ok(())
+}
+
+/// Borrow the complete fixed image set, before any guest initializer runs.
+/// Dynamic image unloading and guest-thread ownership are not supported here.
+pub(crate) fn enter_launch(
+    images: &ImageRegistry,
+    route: ExitRoute,
+) -> Result<LaunchExitScope<'_>, RuntimeError> {
+    validate_cpus(images, route)?;
     let ranges = images
         .images()
         .iter()

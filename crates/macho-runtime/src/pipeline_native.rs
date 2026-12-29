@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
 use macho_exec::{call_constructors, DataSymbolStore, ImageRegistry, StubResolver};
 use macho_objc::extract_initializers;
@@ -10,8 +11,7 @@ use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::platform_adapters::{
-    ProviderAllocator, ProviderHasher, ProviderHostSymbols, ProviderThreading,
-    ProviderUnwindRegistry,
+    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
 };
 use crate::resolver::CompositeResolver;
 use crate::tracer::{EventKind, RuntimeTracer};
@@ -29,59 +29,20 @@ pub(super) fn run_native(
         .clone()
         .unwrap_or_else(RuntimeTracer::disabled);
 
-    // Initialize platform hasher for code signature verification.
-    macho_parse::set_platform_hasher(std::sync::Arc::new(ProviderHasher::new(
-        config.platform.clone(),
-    )));
-
-    // Read the current source revision before consulting the parse cache. A
-    // path-only cache hit must never reuse a parse for replaced executable bytes.
-    let source_data = config
-        .platform
-        .fs()
-        .read(binary_path)
-        .map_err(|e| RuntimeError::Io {
-            path: binary_path.to_path_buf(),
-            source: e,
-        })?;
-    let source_data: std::sync::Arc<[u8]> = std::sync::Arc::from(source_data);
-    let (main_data, arc_parsed) = if let Some(cached) =
-        crate::parse_cache::lookup(binary_path, &source_data)
-    {
-        cached
-    } else {
-        let parsed_result = macho_parse::parse_auto(&source_data, macho_types::CpuType::Arm64)?;
-        let main_data: std::sync::Arc<[u8]> = if macho_parse::is_fat(&source_data) {
-            let slice = macho_parse::fat_slice_for_cpu(&source_data, macho_types::CpuType::Arm64)?;
-            std::sync::Arc::from(slice)
-        } else {
-            source_data.clone()
-        };
-        let arc_parsed = std::sync::Arc::new(parsed_result);
-        let canonical = binary_path
-            .canonicalize()
-            .unwrap_or_else(|_| binary_path.to_path_buf());
-        crate::parse_cache::insert_both(
-            binary_path,
-            canonical,
-            &source_data,
-            main_data.clone(),
-            arc_parsed.clone(),
-        );
-        (main_data, arc_parsed)
-    };
+    let route = ExitRoute::Native;
+    let (main, _) = crate::parse_cache::load_main(binary_path, config, route)?;
     tracer.record(
         EventKind::Pipeline,
         format!(
             "parsed {} ({} segments, {} commands)",
             binary_path.display(),
-            arc_parsed.segments.len(),
-            arc_parsed.commands.len(),
+            main.parsed.segments.len(),
+            main.parsed.commands.len(),
         ),
     );
 
     // 3. Security evaluation
-    let security_report = security::evaluate_security(&arc_parsed, binary_path, config)?;
+    let security_report = security::evaluate_security(&main.parsed, binary_path, config)?;
     tracer.record(
         EventKind::Pipeline,
         format!(
@@ -260,7 +221,7 @@ pub(super) fn run_native(
 
     // BFS dependency loading (skip system libraries)
     let dep_stats = loader::load_dependencies(
-        &arc_parsed,
+        &main.parsed,
         &mut registry,
         binary_dir,
         config.platform.fs(),
@@ -270,7 +231,7 @@ pub(super) fn run_native(
 
     // Load the main binary last
     let main_load_start = Instant::now();
-    let app_idx = registry.load_preparsed("__main__", arc_parsed, main_data)?;
+    let app_idx = registry.load_preparsed("__main__", main.parsed, main.data)?;
     tracer.record_perf_timing(
         "map_images",
         "main_image_load_us",
@@ -305,10 +266,7 @@ pub(super) fn run_native(
 
     // The guard borrows all fixed mappings before any guest initializer runs.
     // Error paths discard pending callbacks; only normal completion invokes.
-    let exit_scope = crate::exit_lifecycle::enter_launch(
-        &registry,
-        libsystem_shims::exit_registry::ExitRoute::Native,
-    )?;
+    let exit_scope = crate::exit_lifecycle::enter_launch(&registry, route)?;
 
     // 7.3. Patch TLV thunks before protect() makes __DATA read-only
     for loaded in registry.images() {

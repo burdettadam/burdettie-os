@@ -100,6 +100,12 @@ impl Loader<Registered> {
 impl Loader<Protected> {
     /// Dispatch ObjC +load methods and run C/C++ constructors.
     pub fn initialize(mut self) -> Result<Loader<Initialized>, RuntimeError> {
+        // Mapping and inspection can be cross-architecture. +load and constructors cannot.
+        let registry = self.inner.registry.as_ref().expect("registry set");
+        crate::exit_lifecycle::validate_cpus(
+            registry,
+            libsystem_shims::exit_registry::ExitRoute::Native,
+        )?;
         let mut init_count = 0;
 
         // +load methods
@@ -126,13 +132,10 @@ impl Loader<Protected> {
         }
 
         // Constructors
-        {
-            let registry = self.inner.registry.as_ref().expect("registry set");
-            for loaded in registry.images() {
-                let inits = extract_initializers(&loaded.parsed, &loaded.data);
-                if !inits.constructors.is_empty() {
-                    init_count += call_constructors(&loaded.image, &inits)?;
-                }
+        for loaded in registry.images() {
+            let inits = extract_initializers(&loaded.parsed, &loaded.data);
+            if !inits.constructors.is_empty() {
+                init_count += call_constructors(&loaded.image, &inits)?;
             }
         }
 

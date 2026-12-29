@@ -18,7 +18,10 @@ pub use codesig::{parse_code_signature, verify_page_hashes, PageHashMismatch, Pa
 pub use data_in_code::parse_data_in_code;
 pub use error::ParseError;
 pub use exports::{extract_exports, parse_export_trie, ExportedSymbol};
-pub use fat::{fat_slice_for_cpu, fat_slice_for_cpu_subtype, is_fat, parse_auto, parse_fat};
+pub use fat::{
+    fat_slice_for_cpu, fat_slice_for_cpu_subtype, is_fat, parse_auto, parse_auto_with_slice,
+    parse_fat,
+};
 pub use fixups::{extract_fixups, BindEntry, ChainedFixup, FixupModel, Fixups, RebaseEntry};
 pub use func_starts::parse_function_starts;
 pub use indirect::{read_indirect_symbol_table, resolve_indirect_symbols, IndirectSymbolEntry};

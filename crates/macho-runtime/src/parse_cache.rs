@@ -1,113 +1,94 @@
-//! Content-bound per-process binary parse cache shared across execution pipelines.
-//!
-//! Every lookup receives the bytes just read through the configured filesystem
-//! provider. A path hit is reusable only when the SHA-256 of those source bytes
-//! matches the cached source revision. This deliberately trades the old
-//! path-only no-I/O fast path for freshness: the exact bytes parsed, admitted,
-//! and mapped must be the bytes observed for this invocation.
-//!
-//! The cache is intentionally not cleared by runtime reset. Unchanged source
-//! bytes can reuse their immutable parse result across benchmark iterations;
-//! replaced or modified bytes miss and are reparsed.
+//! The cache holds a thin image and its parse. Its identity covers the full
+//! file, including the FAT table and every unselected slice. Read through
+//! the current platform on every invocation, even after a runtime reset.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use libsystem_shims::exit_registry::ExitRoute;
 use macho_parse::ParsedMachO;
+use macho_types::CpuType;
 use sha2::{Digest, Sha256};
 
+use crate::config::RuntimeConfig;
+use crate::error::RuntimeError;
+use crate::platform_adapters::ProviderHasher;
+
+#[derive(Clone)]
 pub(crate) struct CachedBinary {
-    /// Selected thin image bytes passed to the mapper.
     pub(crate) data: Arc<[u8]>,
     pub(crate) parsed: Arc<ParsedMachO>,
-    /// Digest of the complete file read from FilesystemProvider, before fat slicing.
     source_sha256: [u8; 32],
 }
 
-static BINARY_PARSE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinary>>> = OnceLock::new();
+type ByPath = HashMap<PathBuf, CachedBinary>;
+// A native and an interpreted launch can select different slices of one revision.
+static CACHE: LazyLock<Mutex<HashMap<u32, ByPath>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn binary_parse_cache() -> &'static Mutex<HashMap<PathBuf, CachedBinary>> {
-    BINARY_PARSE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn digest(source_data: &[u8]) -> [u8; 32] {
-    Sha256::digest(source_data).into()
-}
-
-/// Look up a cached parse result only when the current source bytes match.
-///
-/// Callers must read through their configured FilesystemProvider first and
-/// pass those exact bytes here. The returned data and parsed object were created
-/// from the same source revision. A miss leaves parsing and cache replacement
-/// to the caller.
-pub(crate) fn lookup(path: &Path, source_data: &[u8]) -> Option<(Arc<[u8]>, Arc<ParsedMachO>)> {
-    let source_sha256 = digest(source_data);
-    let mut guard = binary_parse_cache()
+fn lookup(cpu: CpuType, path: &Path, digest: &[u8; 32]) -> Option<CachedBinary> {
+    CACHE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&u32::from(cpu))?
+        .get(path)
+        .filter(|image| &image.source_sha256 == digest)
+        .cloned()
+}
 
-    if let Some(cached) = guard.get(path) {
-        if cached.source_sha256 == source_sha256 {
-            return Some((cached.data.clone(), cached.parsed.clone()));
-        }
+/// The boolean preserves the typestate loader's cache-hit trace.
+/// Admission remains a separate step on every launch, including hits.
+pub(crate) fn load_main(
+    path: &Path,
+    config: &RuntimeConfig,
+    route: ExitRoute,
+) -> Result<(CachedBinary, bool), RuntimeError> {
+    macho_parse::set_platform_hasher(Arc::new(ProviderHasher::new(config.platform.clone())));
+    let source = config
+        .platform
+        .fs()
+        .read(path)
+        .map_err(|source| RuntimeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    // Keep the original parse-only preference on hosts without a native backend.
+    let cpu = crate::exit_lifecycle::route_cpu(route).unwrap_or(CpuType::Arm64);
+    let source_sha256 = Sha256::digest(&source).into();
+    if let Some(hit) = lookup(cpu, path, &source_sha256) {
+        return Ok((hit, true));
     }
 
-    // Preserve canonical aliases, but never let an alias bypass content binding.
+    // Keep filesystem I/O, hashing and parsing outside the global lock.
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if canonical == path {
-        return None;
-    }
-    if let Some(cached) = guard.get(&canonical) {
-        if cached.source_sha256 == source_sha256 {
-            let data = cached.data.clone();
-            let parsed = cached.parsed.clone();
-            guard.insert(
-                path.to_path_buf(),
-                CachedBinary {
-                    data: data.clone(),
-                    parsed: parsed.clone(),
-                    source_sha256,
-                },
-            );
-            return Some((data, parsed));
+    if path != canonical {
+        if let Some(hit) = lookup(cpu, &canonical, &source_sha256) {
+            CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(u32::from(cpu))
+                .or_default()
+                .insert(path.to_path_buf(), hit.clone());
+            return Ok((hit, true));
         }
     }
-    None
-}
 
-/// Insert an entry under both raw and canonical paths, binding it to the
-/// complete source bytes read for this invocation. Data may be a selected
-/// architecture slice of a universal/fat binary.
-pub(crate) fn insert_both(
-    raw: &Path,
-    canonical: PathBuf,
-    source_data: &[u8],
-    data: Arc<[u8]>,
-    parsed: Arc<ParsedMachO>,
-) {
-    let source_sha256 = digest(source_data);
-    let mut guard = binary_parse_cache()
+    // The mapper must see the same bytes against which offsets were decoded.
+    let (parsed, selected) = macho_parse::parse_auto_with_slice(&source, cpu)?;
+    let image = CachedBinary {
+        data: Arc::from(selected),
+        parsed: Arc::new(parsed),
+        source_sha256,
+    };
+    let mut guard = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if raw != canonical.as_path() {
-        guard.insert(
-            raw.to_path_buf(),
-            CachedBinary {
-                data: data.clone(),
-                parsed: parsed.clone(),
-                source_sha256,
-            },
-        );
+    let cache = guard.entry(u32::from(cpu)).or_default();
+    if path != canonical {
+        cache.insert(path.to_path_buf(), image.clone());
     }
-    guard.insert(
-        canonical,
-        CachedBinary {
-            data,
-            parsed,
-            source_sha256,
-        },
-    );
+    cache.insert(canonical, image.clone());
+    Ok((image, false))
 }
 
 #[cfg(test)]
@@ -159,64 +140,133 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn unchanged_source_bytes_reuse_the_same_immutable_parse() {
-        let directory = TempDirectory::new();
-        let path = directory.0.join("app");
-        let source = image(1);
-        std::fs::write(&path, &source).unwrap();
-        let parsed = Arc::new(macho_parse::parse(&source).expect("valid fixture"));
-        let mapped: Arc<[u8]> = Arc::from(source.clone());
-        let canonical = path.canonicalize().unwrap();
-
-        insert_both(&path, canonical, &source, mapped.clone(), parsed.clone());
-
-        let (cached_data, cached_parsed) =
-            lookup(&path, &std::fs::read(&path).unwrap()).expect("matching source cache hit");
-        assert!(Arc::ptr_eq(&cached_data, &mapped));
-        assert!(Arc::ptr_eq(&cached_parsed, &parsed));
+    fn load(path: &Path) -> (CachedBinary, bool) {
+        load_main(
+            path,
+            &RuntimeConfig::permissive(path),
+            ExitRoute::Arm64Interpreter,
+        )
+        .expect("load fixture")
     }
 
     #[test]
-    fn same_path_and_same_size_replacement_invalidates_raw_and_canonical_aliases() {
-        let directory = TempDirectory::new();
-        let file = directory.0.join("app");
-        let raw_alias = directory.0.join(".").join("app");
-        let original = image(1);
-        let replacement = image(2);
-        assert_eq!(original.len(), replacement.len());
-        std::fs::write(&file, &original).unwrap();
-
-        let parsed = Arc::new(macho_parse::parse(&original).expect("valid original"));
-        let mapped: Arc<[u8]> = Arc::from(original.clone());
-        let canonical = file.canonicalize().unwrap();
-        insert_both(&raw_alias, canonical.clone(), &original, mapped, parsed);
-
-        assert!(lookup(&raw_alias, &original).is_some());
-        assert!(lookup(&canonical, &original).is_some());
-
-        // The replacement changes only a payload byte; size, path and parsed
-        // load-command metadata remain the same. Content identity must still miss.
-        std::fs::write(&file, &replacement).unwrap();
-        assert!(lookup(&raw_alias, &replacement).is_none());
-        assert!(lookup(&canonical, &replacement).is_none());
+    fn unchanged_source_reuses_the_parse_but_a_missing_file_still_fails() {
+        let dir = TempDirectory::new();
+        let path = dir.0.join("app");
+        std::fs::write(&path, image(1)).unwrap();
+        let (first, hit) = load(&path);
+        assert!(!hit);
+        let (again, hit) = load(&path);
+        assert!(hit);
+        assert!(Arc::ptr_eq(&again.data, &first.data));
+        assert!(Arc::ptr_eq(&again.parsed, &first.parsed));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            load_main(
+                &path,
+                &RuntimeConfig::permissive(&path),
+                ExitRoute::Arm64Interpreter
+            ),
+            Err(RuntimeError::Io { .. })
+        ));
     }
 
     #[test]
-    fn changed_source_is_not_hidden_by_a_stale_raw_alias() {
-        let directory = TempDirectory::new();
-        let file = directory.0.join("app");
-        let raw_alias = directory.0.join(".").join("app");
-        let original = image(3);
-        let replacement = image(4);
-        std::fs::write(&file, &original).unwrap();
+    fn same_size_replacement_invalidates_raw_and_canonical_aliases() {
+        let dir = TempDirectory::new();
+        let sub = dir.0.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let raw = sub.join("../app");
+        std::fs::write(&raw, image(1)).unwrap();
+        let canonical = raw.canonicalize().unwrap();
+        assert_ne!(raw, canonical);
+        let (original, _) = load(&canonical);
+        let (alias, hit) = load(&raw);
+        assert!(hit && Arc::ptr_eq(&original.parsed, &alias.parsed));
+        std::fs::write(&canonical, image(2)).unwrap();
+        let (replacement, hit) = load(&raw);
+        assert!(!hit);
+        assert_eq!(replacement.data.as_ref(), image(2));
+        let (again, hit) = load(&canonical);
+        assert!(hit && Arc::ptr_eq(&replacement.parsed, &again.parsed));
+        assert_eq!(original.data.as_ref(), image(1));
+    }
 
-        let parsed = Arc::new(macho_parse::parse(&original).expect("valid original"));
-        let mapped: Arc<[u8]> = Arc::from(original.clone());
-        let canonical = file.canonicalize().unwrap();
-        insert_both(&raw_alias, canonical, &original, mapped, parsed);
+    #[test]
+    fn malformed_replacement_cannot_reuse_or_poison_an_earlier_parse() {
+        let dir = TempDirectory::new();
+        let path = dir.0.join("app");
+        let mut data = image(3);
+        std::fs::write(&path, &data).unwrap();
+        let (first, _) = load(&path);
+        data[0] = 0;
+        std::fs::write(&path, data).unwrap();
+        assert!(matches!(
+            load_main(
+                &path,
+                &RuntimeConfig::permissive(&path),
+                ExitRoute::Arm64Interpreter
+            ),
+            Err(RuntimeError::Parse(_))
+        ));
+        std::fs::write(&path, image(3)).unwrap();
+        let (again, hit) = load(&path);
+        assert!(hit && Arc::ptr_eq(&first.parsed, &again.parsed));
+    }
 
-        assert!(lookup(&raw_alias, &replacement).is_none());
-        assert!(lookup(&raw_alias, &original).is_some());
+    #[test]
+    fn cache_binds_the_complete_universal_file_and_maps_only_the_selected_slice() {
+        let dir = TempDirectory::new();
+        let path = dir.0.join("app");
+        let mut fat: Vec<_> = [
+            0xcafebabe, 2, 0x01000007, 3, 0x4000, 0x4000, 14, 0x0100000c, 0, 0x8000, 0x4000, 14,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        fat.resize(0x4000, 0);
+        let mut intel = image(1);
+        intel[4..8].copy_from_slice(&0x01000007_u32.to_le_bytes());
+        intel[8..12].copy_from_slice(&3_u32.to_le_bytes());
+        fat.extend_from_slice(&intel);
+        fat.extend(image(2));
+        std::fs::write(&path, &fat).unwrap();
+        let (first, hit) = load(&path);
+        assert!(!hit);
+        assert_eq!(first.parsed.header.cpu_type, CpuType::Arm64);
+        assert_eq!(first.data.as_ref(), image(2));
+        let native =
+            || load_main(&path, &RuntimeConfig::permissive(&path), ExitRoute::Native).unwrap();
+        if cfg!(target_arch = "x86_64") {
+            let (x86, hit) = native();
+            assert!(!hit);
+            assert_eq!(x86.parsed.header.cpu_type, CpuType::X86_64);
+            assert_eq!(x86.data.as_ref(), intel);
+            assert!(native().1);
+        } else if cfg!(target_arch = "aarch64") {
+            let (arm, hit) = native();
+            assert!(hit && Arc::ptr_eq(&arm.parsed, &first.parsed));
+        }
+        let (again, hit) = load(&path);
+        assert!(hit && Arc::ptr_eq(&again.parsed, &first.parsed));
+
+        // Only the unselected slice changes. The complete revision must miss.
+        fat[0x7fff] = 9;
+        std::fs::write(&path, &fat).unwrap();
+        let (updated, hit) = load(&path);
+        assert!(!hit);
+        assert_eq!(updated.data, first.data);
+        assert!(!Arc::ptr_eq(&updated.parsed, &first.parsed));
+        if cfg!(target_arch = "x86_64") {
+            let (x86, hit) = native();
+            assert!(!hit);
+            assert_eq!(x86.data[0x3fff], 9);
+        }
+
+        fat[0xbfff] = 4;
+        std::fs::write(&path, &fat).unwrap();
+        let (last, hit) = load(&path);
+        assert!(!hit);
+        assert_eq!(last.data.as_ref(), image(4));
     }
 }

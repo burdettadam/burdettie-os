@@ -314,10 +314,54 @@ fn native_fixture(output: u64) -> Vec<u8> {
     macho(&code, 0x0100_0007)
 }
 
+// Each slice returns a different value. Keep the path, revision and process
+// constant across all four calls to exercise both cache hits and misses.
+fn alternate_universal_routes() {
+    const ARM: u32 = 0x0100_000c;
+    const INTEL: u32 = 0x0100_0007;
+    let mut fat: Vec<_> = [
+        0xcafe_babe,
+        2,
+        ARM,
+        0,
+        0x4000,
+        0x4000,
+        14,
+        INTEL,
+        0,
+        0x8000,
+        0x4000,
+        14,
+    ]
+    .into_iter()
+    .flat_map(u32::to_be_bytes)
+    .collect();
+    fat.resize(0x4000, 0);
+    let mut arm = ArmCode::default();
+    arm.mov64(0, 37);
+    arm.words.push(0xd65f_03c0); // RET
+    fat.extend(macho(&arm.finish(), ARM));
+    fat.extend(macho(&[0xb8, 42, 0, 0, 0, 0xc3], INTEL)); // MOV EAX, 42; RET
+    let fixture = Fixture::write("universal", &fat);
+    let config = fixture.config();
+    let native_status = if cfg!(target_arch = "x86_64") { 42 } else { 37 };
+    for _ in 0..2 {
+        let arm = Runtime::load_and_run_interpreted(&fixture.0, &config).unwrap();
+        assert_eq!(arm.exit_code, 37);
+        let native = Runtime::load_and_run(&fixture.0, &config).unwrap();
+        assert_eq!(native.exit_code, native_status);
+    }
+}
+
 #[test]
 fn launch_owned_callbacks_follow_real_runtime_paths() {
     const CHILD: &str = "BURDETTIE_LAUNCH_CLEANUP_CASE";
     if let Ok(mode) = std::env::var(CHILD) {
+        if mode == "universal" {
+            alternate_universal_routes();
+            println!("BURDETTIE_LAUNCH_CLEANUP_PASSED:{mode}");
+            return;
+        }
         assert!(matches!(
             arm64_translate::decode::decode(0, 0),
             arm64_translate::Instruction::Unknown { raw: 0 }
@@ -441,6 +485,7 @@ fn launch_owned_callbacks_follow_real_runtime_paths() {
     ];
     if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         cases.push("native_return");
+        cases.push("universal");
     }
     for mode in cases {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
