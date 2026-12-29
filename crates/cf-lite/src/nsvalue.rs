@@ -298,8 +298,7 @@ fn type_encoding_size(enc: &str) -> usize {
 // ── NSStringFrom* free functions ───────────────────────────────────
 //
 // These are C functions (not ObjC methods) that convert CG/NS types to
-// NSString. On ARM64, CGPoint/NSRange (≤16 bytes) are passed in registers;
-// CGRect (32 bytes) is passed indirectly via pointer.
+// NSString. Use the C aggregate layout for the platform's calling convention.
 
 /// `NSStringFromPoint(CGPoint)` → NSString like `"{x, y}"`.
 /// ARM64 ABI: CGPoint (16 bytes) passed as two f64s in x0/x1 (d0/d1).
@@ -317,9 +316,12 @@ pub extern "C" fn shim_nsstringfromsize(width: f64, height: f64) -> u64 {
 }
 
 /// `NSStringFromRect(CGRect)` → NSString like `"{{x, y}, {w, h}}"`.
-/// ARM64 ABI: CGRect (32 bytes) passed as four f64s in d0-d3 (or x0-x3).
-pub extern "C" fn shim_nsstringfromrect(x: f64, y: f64, w: f64, h: f64) -> u64 {
-    let s = format!("{{{{{x}, {y}}}, {{{w}, {h}}}}}");
+/// ARM64 passes this aggregate in d0-d3. x86-64 passes it on the stack.
+pub extern "C" fn shim_nsstringfromrect(rect: crate::cg_types::CGRect) -> u64 {
+    let s = format!(
+        "{{{{{}, {}}}, {{{}, {}}}}}",
+        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
+    );
     let c = std::ffi::CString::new(s).unwrap_or_default();
     cfstring::shim_cf_string_create_with_cstring(0, c.as_ptr(), 0)
 }
@@ -427,8 +429,9 @@ mod tests {
 
     #[test]
     fn string_from_rect() {
-        let s = shim_nsstringfromrect(0.0, 0.0, 1024.0, 768.0);
-        assert_string_eq(s, "{{0, 0}, {1024, 768}}");
+        let rect = crate::cg_types::CGRect::new(10.0, 20.0, 300.0, 400.0);
+        let s = shim_nsstringfromrect(rect);
+        assert_string_eq(s, "{{10, 20}, {300, 400}}");
     }
 
     #[test]
