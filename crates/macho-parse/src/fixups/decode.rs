@@ -1,8 +1,8 @@
-//! Opcode decoders for classic (rebase/bind) and chained fixup formats.
+//! Opcode decoders for classic (rebase/bind) fixups.
 
 use super::{
-    read_cstring, read_sleb128, read_uleb128, BindEntry, ChainedFixup, RebaseEntry,
-    BIND_IMMEDIATE_MASK, BIND_OPCODE_ADD_ADDR_ULEB, BIND_OPCODE_DONE, BIND_OPCODE_DO_BIND,
+    read_cstring, read_sleb128, read_uleb128, BindEntry, RebaseEntry, BIND_IMMEDIATE_MASK,
+    BIND_OPCODE_ADD_ADDR_ULEB, BIND_OPCODE_DONE, BIND_OPCODE_DO_BIND,
     BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED, BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB,
     BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB, BIND_OPCODE_MASK, BIND_OPCODE_SET_ADDEND_SLEB,
     BIND_OPCODE_SET_DYLIB_ORDINAL_IMM, BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB,
@@ -239,107 +239,4 @@ pub fn parse_binds(data: &[u8], bind_off: u32, bind_size: u32, is_lazy: bool) ->
     }
 
     entries
-}
-
-// ── Chained fixups decoder ─────────────────────────────────────────
-
-/// Parse the chained fixups header from LC_DYLD_CHAINED_FIXUPS data.
-pub fn parse_chained_fixups(
-    data: &[u8],
-    fixup_off: u32,
-    fixup_size: u32,
-) -> (Vec<ChainedFixup>, u16) {
-    if fixup_size == 0 || (fixup_off as usize + fixup_size as usize) > data.len() {
-        return (Vec::new(), 0);
-    }
-
-    let base = fixup_off as usize;
-    let buf = &data[base..base + fixup_size as usize];
-
-    if buf.len() < 32 {
-        return (Vec::new(), 0);
-    }
-
-    let _fixups_version = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let starts_offset = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-    let _imports_offset = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    let _symbols_offset = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-    let _imports_count = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    let _imports_format = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-
-    if starts_offset + 4 > buf.len() {
-        return (Vec::new(), 0);
-    }
-    let seg_count = u32::from_le_bytes([
-        buf[starts_offset],
-        buf[starts_offset + 1],
-        buf[starts_offset + 2],
-        buf[starts_offset + 3],
-    ]) as usize;
-
-    let offsets_start = starts_offset + 4;
-    if offsets_start + seg_count * 4 > buf.len() {
-        return (Vec::new(), 0);
-    }
-
-    let mut pointer_format: u16 = 0;
-    let mut fixups = Vec::new();
-
-    for seg_i in 0..seg_count {
-        let off_pos = offsets_start + seg_i * 4;
-        let seg_info_offset = u32::from_le_bytes([
-            buf[off_pos],
-            buf[off_pos + 1],
-            buf[off_pos + 2],
-            buf[off_pos + 3],
-        ]) as usize;
-
-        if seg_info_offset == 0 {
-            continue;
-        }
-
-        let abs = starts_offset + seg_info_offset;
-        if abs + 22 > buf.len() {
-            continue;
-        }
-
-        let _seg_size = u32::from_le_bytes([buf[abs], buf[abs + 1], buf[abs + 2], buf[abs + 3]]);
-        let page_size = u16::from_le_bytes([buf[abs + 4], buf[abs + 5]]);
-        pointer_format = u16::from_le_bytes([buf[abs + 6], buf[abs + 7]]);
-        let _segment_offset = u64::from_le_bytes([
-            buf[abs + 8],
-            buf[abs + 9],
-            buf[abs + 10],
-            buf[abs + 11],
-            buf[abs + 12],
-            buf[abs + 13],
-            buf[abs + 14],
-            buf[abs + 15],
-        ]);
-        let _max_valid_pointer =
-            u32::from_le_bytes([buf[abs + 16], buf[abs + 17], buf[abs + 18], buf[abs + 19]]);
-        let page_count = u16::from_le_bytes([buf[abs + 20], buf[abs + 21]]);
-
-        let page_starts_base = abs + 22;
-        if usize::from(page_count) * 2 > buf.len() - page_starts_base {
-            continue;
-        }
-
-        for page_i in 0..page_count {
-            let ps_off = page_starts_base + usize::from(page_i) * 2;
-            let page_start = u16::from_le_bytes([buf[ps_off], buf[ps_off + 1]]);
-
-            if page_start == 0xFFFF {
-                continue;
-            }
-
-            fixups.push(ChainedFixup::Rebase {
-                segment_index: seg_i,
-                page_offset: u32::from(page_start) + (u32::from(page_i) * u32::from(page_size)),
-                target: 0,
-            });
-        }
-    }
-
-    (fixups, pointer_format)
 }

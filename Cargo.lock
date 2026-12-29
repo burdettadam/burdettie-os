@@ -2680,6 +2680,7 @@ dependencies = [
  "macho-fixtures",
  "macho-objc",
  "macho-types",
+ "object",
  "platform-core",
  "serde",
  "serde_json",

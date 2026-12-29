@@ -7,6 +7,7 @@ license.workspace      = true
 rust-version.workspace = true
 
 [dependencies]
+object = { version = "0.41.1", default-features = false, features = ["read_core", "macho", "unaligned"] }
 burdettie-macho-core = { path = "../burdettie-macho-core" }
 macho-types = { workspace = true }
 platform-core = { workspace = true }

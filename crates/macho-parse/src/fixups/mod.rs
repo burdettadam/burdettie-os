@@ -4,9 +4,14 @@
 //! - Classic: LC_DYLD_INFO / LC_DYLD_INFO_ONLY → opcode streams
 //! - Modern: LC_DYLD_CHAINED_FIXUPS → pointer chains in __DATA segments
 
+mod chained;
 mod decode;
 
-pub use decode::{parse_binds, parse_chained_fixups, parse_rebases};
+pub use chained::{
+    parse_chained_fixups, read_chained_fixups, read_chained_imports, ChainedAuth, ChainedImport,
+    ChainedPlan, ChainedSite,
+};
+pub use decode::{parse_binds, parse_rebases};
 
 use macho_types::load_command::{LoadCommandPayload, LoadCommandType};
 use serde::{Deserialize, Serialize};
@@ -57,18 +62,6 @@ pub(crate) const BIND_TYPE_TEXT_ABSOLUTE32: u8 = 2;
 #[allow(dead_code)]
 pub(crate) const BIND_TYPE_TEXT_PCREL32: u8 = 3;
 
-// Chained
-#[allow(dead_code)]
-pub(crate) const DYLD_CHAINED_PTR_64: u16 = 2;
-#[allow(dead_code)]
-pub(crate) const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
-#[allow(dead_code)]
-pub(crate) const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
-#[allow(dead_code)]
-pub(crate) const DYLD_CHAINED_PTR_ARM64E_USERLAND: u16 = 12;
-#[allow(dead_code)]
-pub(crate) const DYLD_CHAINED_PTR_ARM64E_USERLAND24: u16 = 13;
-
 // ── Public types ───────────────────────────────────────────────────
 
 /// A single rebase fixup.
@@ -92,7 +85,8 @@ pub struct BindEntry {
     pub is_lazy: bool,
 }
 
-/// A single chained fixup pointer.
+/// A single chained pointer. `page_offset` is the byte offset within the segment.
+/// Targets are unslid virtual addresses. Bind addends include the import addend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChainedFixup {
     Rebase {
@@ -204,25 +198,21 @@ pub(crate) fn read_cstring(data: &[u8], pos: &mut usize) -> String {
 
 /// Extract all fixup information from a parsed Mach-O.
 pub fn extract_fixups(parsed: &crate::ParsedMachO, raw_data: &[u8]) -> Fixups {
-    for cmd in &parsed.commands {
-        if cmd.cmd == LoadCommandType::DyldChainedFixups {
-            if let LoadCommandPayload::LinkEdit {
-                data_off,
-                data_size,
-            } = &cmd.payload
-            {
-                let (chained, ptr_fmt) = parse_chained_fixups(raw_data, *data_off, *data_size);
-                return Fixups {
-                    model: FixupModel::Chained {
-                        pointer_format: ptr_fmt,
-                    },
-                    rebases: Vec::new(),
-                    binds: Vec::new(),
-                    weak_binds: Vec::new(),
-                    lazy_binds: Vec::new(),
-                    chained,
-                };
-            }
+    match read_chained_fixups(parsed, raw_data) {
+        Ok(None) => {}
+        result => {
+            // Keep this legacy reporting API best-effort. The executor uses the
+            // checked reader directly and never falls back to classic opcodes.
+            let (chained, pointer_format) = result
+                .ok()
+                .flatten()
+                .and_then(|plan| plan.report().ok())
+                .unwrap_or_default();
+            return Fixups {
+                model: FixupModel::Chained { pointer_format },
+                chained,
+                ..Fixups::empty()
+            };
         }
     }
 

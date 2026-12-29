@@ -1,3 +1,5 @@
+pub mod chained;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
