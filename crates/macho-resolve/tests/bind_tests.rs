@@ -244,3 +244,35 @@ mod tests {
         assert!(report.is_complete());
     }
 }
+
+#[test]
+fn chained_imports_work_without_nlist_and_preserve_library_ordinals() {
+    use macho_fixtures::chained::{image, CHAINS};
+    use macho_resolve::{bind_symbols, DependencyGraph, ResolutionPlan};
+    let empty = ResolutionPlan {
+        graph: DependencyGraph {
+            nodes: vec![],
+            edges: vec![],
+        },
+        unresolved: vec![],
+        rpaths: vec![],
+        transitive: false,
+    };
+    for (raw, ordinal, weak) in [
+        (0x0102_u32, 258, false),
+        (0x1_ffff, -1, true),
+        (0x1_fffe, -2, true),
+    ] {
+        let mut bytes = image();
+        bytes[CHAINS + 72..CHAINS + 76].copy_from_slice(&raw.to_le_bytes());
+        assert!(macho_parse::parse(&bytes).unwrap().symbols.is_none());
+        let report = bind_symbols(&bytes, &empty);
+        assert_eq!(report.bindings.len(), 1);
+        let entry = &report.bindings[0];
+        assert_eq!(entry.name, "_foo");
+        assert_eq!(entry.dylib_ordinal, ordinal);
+        assert_eq!(entry.is_weak, weak);
+        assert_eq!(report.weak_unbound_count, usize::from(weak));
+        assert_eq!(report.is_complete(), weak);
+    }
+}

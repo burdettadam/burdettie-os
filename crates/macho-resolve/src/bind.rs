@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use macho_parse::{extract_exports, parse, ExportedSymbol};
+use macho_parse::{extract_exports, fixups::read_chained_imports, parse, ExportedSymbol};
 use serde::{Deserialize, Serialize};
 
 use crate::ResolutionPlan;
@@ -18,7 +18,7 @@ use crate::ResolutionPlan;
 pub struct SymbolBinding {
     /// The symbol name being resolved.
     pub name: String,
-    /// The dylib ordinal from n_desc (1-based index into LC_LOAD_DYLIB list).
+    /// Library ordinal from chained imports, classic opcodes or n_desc.
     pub dylib_ordinal: i64,
     /// Where the symbol was found (dylib install name or path).
     pub resolved_in: Option<String>,
@@ -93,7 +93,7 @@ impl ExportCache {
 /// Perform two-level namespace symbol binding.
 ///
 /// For each undefined symbol in the main binary:
-/// 1. Look at its dylib ordinal (from n_desc field, or from bind opcodes)
+/// 1. Read its library ordinal from the image
 /// 2. Find the corresponding dylib in the resolution plan
 /// 3. Search that dylib's export trie for the symbol
 pub fn bind_symbols(main_data: &[u8], resolution: &ResolutionPlan) -> BindingReport {
@@ -117,72 +117,43 @@ pub fn bind_symbols(main_data: &[u8], resolution: &ResolutionPlan) -> BindingRep
     // Ordinal 1 = first LC_LOAD_DYLIB, ordinal 2 = second, etc.
     let dylib_order: Vec<&str> = parsed.dylibs.iter().map(|d| d.name.as_str()).collect();
 
-    // Method 1: Use bind opcode entries from fixups (most reliable for ordinal info)
-    let fixups = macho_parse::extract_fixups(&parsed, main_data);
-    let all_binds: Vec<_> = fixups
-        .binds
-        .iter()
-        .chain(fixups.lazy_binds.iter())
-        .collect();
-
-    if !all_binds.is_empty() {
-        for bind in &all_binds {
-            let ordinal = bind.dylib_ordinal;
-            let is_weak = bind.is_weak;
-
-            let resolved = resolve_by_ordinal(
-                ordinal,
-                &bind.symbol_name,
-                &dylib_order,
-                resolution,
-                &mut cache,
-            );
-
-            let (resolved_in, address, bound) = match resolved {
-                Some((lib, addr)) => (Some(lib), Some(addr), true),
-                None => (None, None, false),
-            };
-
-            bindings.push(SymbolBinding {
-                name: bind.symbol_name.clone(),
-                dylib_ordinal: ordinal,
-                resolved_in,
-                address,
-                is_weak,
-                bound,
-            });
+    let mut bind = |name: &str, ordinal: i64, is_weak: bool| {
+        let resolved = resolve_by_ordinal(ordinal, name, &dylib_order, resolution, &mut cache);
+        let (resolved_in, address) = resolved.unzip();
+        SymbolBinding {
+            name: name.to_owned(),
+            dylib_ordinal: ordinal,
+            resolved_in,
+            is_weak,
+            bound: address.is_some(),
+            address,
         }
-    } else {
-        // Method 2: Fall back to symtab undefined symbols
-        // The dylib ordinal is encoded in n_desc: GET_LIBRARY_ORDINAL(n_desc)
-        if let Some(ref symtab) = parsed.symbols {
+    };
+
+    // Report each import once, even when many slots use the same symbol.
+    // A stripped chained image may have no nlist entries at all.
+    match read_chained_imports(&parsed, main_data) {
+        Ok(Some(imports)) => {
+            for entry in imports {
+                bindings.push(bind(&entry.name, entry.dylib_ordinal, entry.weak));
+            }
+        }
+        Ok(None) => {
+            let fixups = macho_parse::extract_fixups(&parsed, main_data);
+            for entry in fixups.binds.iter().chain(&fixups.lazy_binds) {
+                bindings.push(bind(&entry.symbol_name, entry.dylib_ordinal, entry.is_weak));
+            }
+        }
+        // Preserve the report's symbol-table fallback for undecodable imports.
+        Err(_) => {}
+    }
+    if bindings.is_empty() {
+        if let Some(symtab) = &parsed.symbols {
             for sym in &symtab.symbols {
-                if sym.sym_type != macho_types::SymbolType::Undefined {
-                    continue;
+                if sym.sym_type == macho_types::SymbolType::Undefined && !sym.name.is_empty() {
+                    let ordinal = i64::from((sym.desc >> 8) & 0xff);
+                    bindings.push(bind(&sym.name, ordinal, sym.desc & 0x0080 != 0));
                 }
-                if sym.name.is_empty() {
-                    continue;
-                }
-
-                let ordinal = ((sym.desc >> 8) & 0xFF) as i64;
-                let is_weak = (sym.desc & 0x0080) != 0; // N_WEAK_REF
-
-                let resolved =
-                    resolve_by_ordinal(ordinal, &sym.name, &dylib_order, resolution, &mut cache);
-
-                let (resolved_in, address, bound) = match resolved {
-                    Some((lib, addr)) => (Some(lib), Some(addr), true),
-                    None => (None, None, false),
-                };
-
-                bindings.push(SymbolBinding {
-                    name: sym.name.clone(),
-                    dylib_ordinal: ordinal,
-                    resolved_in,
-                    address,
-                    is_weak,
-                    bound,
-                });
             }
         }
     }
@@ -242,7 +213,7 @@ fn resolve_by_ordinal(
         }
         // BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE (-1): look in main exe
         -1 => {
-            let main_path = &resolution.graph.nodes[0].path;
+            let main_path = &resolution.graph.nodes.first()?.path;
             cache.lookup(main_path, symbol_name)
         }
         // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2): search all
