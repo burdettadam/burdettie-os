@@ -401,6 +401,94 @@ mod tests {
         rt.register_synthetic_class(info);
     }
 
+    #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn x86_64_dispatch_preserves_struct_and_scalar_arguments() {
+        use crate::shims::dispatch::{
+            objc_msg_send_addr, objc_msg_send_stret_addr, objc_msg_send_super2_addr,
+            objc_msg_send_super2_stret_addr, objc_msg_send_super_addr,
+            objc_msg_send_super_stret_addr,
+        };
+
+        // Larger than two eightbytes, so the compiler supplies a hidden result pointer.
+        #[derive(Debug, PartialEq)]
+        #[repr(C)]
+        struct Packet {
+            receiver: u64,
+            selector: u64,
+            value: u64,
+            scale: f64,
+        }
+
+        extern "C" fn packet(receiver: u64, selector: u64, value: u64, scale: f64) -> Packet {
+            Packet {
+                receiver,
+                selector,
+                value,
+                scale,
+            }
+        }
+        extern "C" fn scalar(receiver: u64, _selector: u64, value: u64) -> u64 {
+            receiver ^ value
+        }
+
+        let base = 0x1001_1000;
+        let child = 0x1001_2000;
+        setup_lookup_class(
+            "PacketParent",
+            base,
+            &[
+                ("packet:scale:", packet as *const () as u64),
+                ("scalar:", scalar as *const () as u64),
+            ],
+        );
+        setup_lookup_class("PacketChild", child, &[]);
+        {
+            let mut guard = OBJC_RUNTIME.write().unwrap();
+            let class = guard
+                .as_mut()
+                .unwrap()
+                .get_class_mut("PacketChild")
+                .unwrap();
+            class.is_root = false;
+            class.superclass_addr = Some(base);
+        }
+
+        let object = [child, 0u64];
+        let receiver = object.as_ptr() as u64;
+        let super_arg = [receiver, base];
+        let super2_arg = [receiver, child];
+        let selector = c"packet:scale:".as_ptr() as u64;
+        for (arg, stret, ordinary) in [
+            (receiver, objc_msg_send_stret_addr(), objc_msg_send_addr()),
+            (
+                super_arg.as_ptr() as u64,
+                objc_msg_send_super_stret_addr(),
+                objc_msg_send_super_addr(),
+            ),
+            (
+                super2_arg.as_ptr() as u64,
+                objc_msg_send_super2_stret_addr(),
+                objc_msg_send_super2_addr(),
+            ),
+        ] {
+            // SAFETY: Each assembly entry accepts the selected method's C ABI.
+            // The object and both objc_super pairs live through the calls.
+            let (result, number) = unsafe {
+                let send_packet: unsafe extern "C" fn(u64, u64, u64, f64) -> Packet =
+                    std::mem::transmute(stret);
+                let send_scalar: unsafe extern "C" fn(u64, u64, u64) -> u64 =
+                    std::mem::transmute(ordinary);
+                (
+                    send_packet(arg, selector, 42, 3.25),
+                    send_scalar(arg, c"scalar:".as_ptr() as u64, 17),
+                )
+            };
+            assert_eq!(result, packet(receiver, selector, 42, 3.25));
+            assert_eq!(number, receiver ^ 17);
+        }
+    }
+
     #[test]
     fn lookup_nil_receiver() {
         let sel = CString::new("init").unwrap();
