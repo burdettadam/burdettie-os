@@ -292,6 +292,37 @@ unsafe extern "C" fn tlv_get_addr_thunk(desc: *mut TlvDescriptor) -> *mut u8 {
     );
 }
 
+// LLVM's CSR_64_TLS_Darwin keeps integer registers live across a lookup.
+// The descriptor arrives in RDI and the result leaves in RAX. Preserve the
+// seven extra registers that a SysV C callee may overwrite. Seven pushes
+// also align the stack to 16 bytes for the call into Rust.
+#[cfg(all(target_arch = "x86_64", unix))]
+#[unsafe(naked)]
+unsafe extern "C" fn tlv_get_addr_thunk(desc: *mut TlvDescriptor) -> *mut u8 {
+    core::arch::naked_asm!(
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {resolve}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "ret",
+        resolve = sym tlv_get_addr,
+    );
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", unix))))]
+use self::tlv_get_addr as tlv_get_addr_thunk;
+
 unsafe extern "C" fn tlv_get_addr(desc: *mut TlvDescriptor) -> *mut u8 {
     let d = unsafe { &*desc };
     let offset = d.offset;
@@ -643,14 +674,7 @@ pub fn patch_tlv_thunks(image: &MappedImage, parsed: &ParsedMachO) -> usize {
                 .insert(desc_ptr as usize, Arc::clone(&image_info));
         }
         unsafe {
-            #[cfg(target_arch = "aarch64")]
-            {
-                (*desc_ptr).thunk = tlv_get_addr_thunk;
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                (*desc_ptr).thunk = tlv_get_addr;
-            }
+            (*desc_ptr).thunk = tlv_get_addr_thunk;
             (*desc_ptr).key = pkey as usize;
             // offset stays as-is (it's the offset within the TLV block).
         }
@@ -685,9 +709,8 @@ mod tests {
         *guard = None;
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn tlv_thunk_preserves_live_integer_and_fp_registers() {
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", unix)))]
+    fn with_test_descriptor(check: impl FnOnce(*mut TlvDescriptor)) {
         let _registry_guard = TLV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pkey = tls::create_key(tlv_block_destructor).expect("TLV key");
         let info = Arc::new(TlvImageInfo {
@@ -708,23 +731,59 @@ mod tests {
                 .descriptors
                 .insert((&mut descriptor as *mut TlvDescriptor) as usize, info);
         }
-        let pointer: *mut u8;
-        let live_integer: u64;
-        let live_float: f64;
-        unsafe {
-            core::arch::asm!(
-                "blr x16",
-                inlateout("x0") &mut descriptor as *mut TlvDescriptor => pointer,
-                inlateout("x8") 0x1234_5678_9abc_def0_u64 => live_integer,
-                inlateout("d0") 3.25_f64 => live_float,
-                in("x16") tlv_get_addr_thunk as *const (),
-                clobber_abi("C"),
-            );
-        }
-        assert!(!pointer.is_null());
-        assert_eq!(live_integer, 0x1234_5678_9abc_def0);
-        assert_eq!(live_float.to_bits(), 3.25_f64.to_bits());
+        check(&mut descriptor);
         cleanup_test_key(pkey);
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn tlv_thunk_preserves_darwin_integer_arguments() {
+        with_test_descriptor(|descriptor| {
+            // Repeat to exercise both the first allocation and an existing block.
+            for _ in 0..2 {
+                let pointer: *mut u8;
+                let argument: u64;
+                let temporary: u64;
+                // SAFETY: descriptor is live and registered for the call. The
+                // first word is its thunk. Declare all ordinary C clobbers.
+                unsafe {
+                    core::arch::asm!(
+                        "call qword ptr [rdi]",
+                        in("rdi") descriptor,
+                        lateout("rax") pointer,
+                        inlateout("rsi") 0x1234_5678_9abc_def0_u64 => argument,
+                        inlateout("r11") 0x2345_6789_abcd_ef01_u64 => temporary,
+                        clobber_abi("C"),
+                    );
+                }
+                assert!(!pointer.is_null());
+                assert_eq!(argument, 0x1234_5678_9abc_def0);
+                assert_eq!(temporary, 0x2345_6789_abcd_ef01);
+            }
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tlv_thunk_preserves_live_integer_and_fp_registers() {
+        with_test_descriptor(|descriptor| {
+            let pointer: *mut u8;
+            let live_integer: u64;
+            let live_float: f64;
+            unsafe {
+                core::arch::asm!(
+                    "blr x16",
+                    inlateout("x0") descriptor => pointer,
+                    inlateout("x8") 0x1234_5678_9abc_def0_u64 => live_integer,
+                    inlateout("d0") 3.25_f64 => live_float,
+                    in("x16") tlv_get_addr_thunk as *const (),
+                    clobber_abi("C"),
+                );
+            }
+            assert!(!pointer.is_null());
+            assert_eq!(live_integer, 0x1234_5678_9abc_def0);
+            assert_eq!(live_float.to_bits(), 3.25_f64.to_bits());
+        });
     }
 
     #[test]
