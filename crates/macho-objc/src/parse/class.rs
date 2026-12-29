@@ -383,14 +383,7 @@ pub fn parse_method_list(
                 .and_then(|off| read_cstring(data, off))
                 .unwrap_or_default();
 
-            let target = imp_raw & 0xFF_FFFF_FFFF;
-            let text_vmaddr = parsed
-                .segments
-                .iter()
-                .find(|s| s.name == "__TEXT")
-                .map(|s| s.vmaddr)
-                .unwrap_or(0);
-            let imp_vmaddr = text_vmaddr + target;
+            let imp_vmaddr = super::util::resolve_to_vmaddr(parsed, imp_raw);
 
             if !selector.is_empty() {
                 methods.push(ObjcMethodInfo {

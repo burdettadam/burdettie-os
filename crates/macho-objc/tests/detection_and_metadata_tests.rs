@@ -8,6 +8,39 @@ mod common;
 use macho_objc::{detect_objc, parse_objc_metadata, ObjcMetadata, ObjcPresence};
 use macho_parse::parse;
 
+#[test]
+fn class_list_accepts_file_backed_addresses_and_image_offsets() {
+    const BASE: u64 = 0x1_0000_0000;
+    // One 64-bit segment with a class list. No SDK or host ObjC runtime.
+    let mut bytes: Vec<_> = [0xfeed_facf, 0x0100_0007, 3, 2, 1, 152, 0, 0, 0x19, 152]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    bytes.resize(512, 0);
+    bytes[40..46].copy_from_slice(b"__TEXT");
+    bytes[56..64].copy_from_slice(&BASE.to_le_bytes());
+    bytes[64..72].copy_from_slice(&512_u64.to_le_bytes());
+    bytes[80..88].copy_from_slice(&512_u64.to_le_bytes());
+    bytes[96] = 1; // nsects
+    bytes[104..120].copy_from_slice(b"__objc_classlist");
+    bytes[120..126].copy_from_slice(b"__TEXT");
+    bytes[136..144].copy_from_slice(&(BASE + 192).to_le_bytes());
+    bytes[144] = 8;
+    bytes[152] = 192;
+    bytes[400..407].copy_from_slice(b"Answer\0");
+
+    for base in [0, BASE] {
+        // class list -> class_t -> class_ro_t -> name
+        for (slot, target) in [(192, 224), (224 + 32, 304), (304 + 24, 400)] {
+            bytes[slot..slot + 8].copy_from_slice(&(base + target).to_le_bytes());
+        }
+        let parsed = parse(&bytes).unwrap();
+        let metadata = parse_objc_metadata(&parsed, &bytes);
+        assert_eq!(metadata.class_refs[0].class_data_addr, BASE + 224);
+        assert_eq!(metadata.class_refs[0].name.as_deref(), Some("Answer"));
+    }
+}
+
 // ── Pure C binary has no ObjC ───────────────────────────────────
 
 #[test]
