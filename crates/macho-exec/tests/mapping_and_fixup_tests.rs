@@ -394,3 +394,55 @@ fn map_all_fixtures_without_panic() {
         );
     }
 }
+
+fn synthetic_region(name: &str, vmaddr: u64, vmsize: u64, filesize: u64) -> macho_map::MapRegion {
+    use macho_types::segment::VmProt;
+    macho_map::MapRegion {
+        segment_name: name.into(),
+        vmaddr,
+        vmsize,
+        fileoff: 0,
+        filesize,
+        protection: VmProt::READ,
+        max_protection: VmProt::READ,
+        zerofill_size: vmsize.saturating_sub(filesize),
+    }
+}
+
+#[test]
+fn invalid_source_and_destination_ranges_are_rejected() {
+    let mut bad_file = synthetic_region("file", 0, 4096, 1);
+    bad_file.fileoff = u64::MAX;
+    for region in [
+        bad_file,
+        synthetic_region("wrap", u64::MAX, 2, 1),
+        synthetic_region("copy", 0, 1, 2),
+        synthetic_region("eof", 0, 4096, 3),
+    ] {
+        let plan = MappingPlan {
+            regions: vec![region],
+        };
+        assert!(matches!(
+            MappedImage::map(&plan, &[1, 2], default_mapper(), default_unwind()),
+            Err(ExecError::SegmentOutOfBounds { .. })
+        ));
+    }
+}
+
+#[test]
+fn out_of_order_segments_share_a_page_without_extending_beyond_it() {
+    use macho_types::segment::VmProt;
+    let mapper = default_mapper();
+    let page = mapper.page_size();
+    let mut text = synthetic_region("text", 8192 + 7, 8, 1);
+    text.protection |= VmProt::EXECUTE;
+    let plan = MappingPlan {
+        regions: vec![text, synthetic_region("first", 8192, 7, 1)],
+    };
+    let image = MappedImage::map(&plan, &[42], mapper, default_unwind()).unwrap();
+    assert_eq!(image.total_mapped_size(), page);
+    assert_eq!(image.segment("text").unwrap().size, page - 7);
+    assert!(image.segment_ptr_mut("text", (page - 7) as u64).is_none());
+    image.protect_executable().unwrap();
+    image.protect().unwrap();
+}

@@ -1,3 +1,4 @@
+pub use burdettie_macho_core::mapping::{protection_runs, Extent, Run, Span};
 use macho_parse::ParsedMachO;
 use macho_types::segment::VmProt;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,17 @@ pub struct MapRegion {
     pub max_protection: VmProt,
     /// Bytes beyond filesize that should be zero-filled.
     pub zerofill_size: u64,
+}
+
+impl MapRegion {
+    pub fn extent(&self) -> Extent {
+        Extent {
+            address: self.vmaddr,
+            size: self.vmsize,
+            offset: self.fileoff,
+            file_size: self.filesize,
+        }
+    }
 }
 
 /// Complete mapping plan for a Mach-O binary.

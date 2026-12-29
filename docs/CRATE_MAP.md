@@ -7,6 +7,13 @@
 
 ---
 
+## Reusable Mach-O components
+
+| Crate | Role |
+|---|---|
+| [burdettie-macho-core](../crates/burdettie-macho-core) | Safe borrowed object views, checked image extents and page protection intervals |
+| [burdettie-macho-ffi](../crates/burdettie-macho-ffi) | Optional host static library with a private C ABI and an independent lockfile |
+
 ## Layer 1 — Loader Core (stable, frozen API)
 
 | Crate | Role |

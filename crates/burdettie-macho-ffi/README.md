@@ -1,0 +1,31 @@
+# burdettie-macho-ffi
+
+Private v1 host ABI for the Darling loader experiment. Rust consumers should use [burdettie-macho-core](../burdettie-macho-core) directly. The static library has its own workspace and lockfile to keep the OS runtime and its platform dependencies out of the host build. The normal graph is the core reader, object 0.41.1 and memchr 2.8.0. Compare both lockfiles when updating either registry crate.
+
+## Local build and independent check
+
+From this directory on a native 64-bit GNU/Linux host with Rust 1.93 or newer and a C11 compiler, populate the cache once with `cargo fetch --locked`. The build and C test can then run offline.
+
+```sh
+cargo build --release --locked --offline
+cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude tests/abi.c \
+    target/release/libburdettie_macho_ffi.a -Wl,--gc-sections \
+    -Wl,--exclude-libs,libburdettie_macho_ffi.a -o target/abi
+./target/abi
+cargo clippy --all-targets --locked --offline -- -D warnings
+```
+
+The C test uses synthetic records with an unaligned FAT64 prefix, a slice above 4 GiB, a big-endian PowerPC image, malformed commands, a caller-owned offset array, copy and direct layouts, and shared permissions. Keep C assertions enabled. Run this test against the actual release archive. Rust's unit-test harness links the standard library and cannot exercise the archive's startup constraints.
+
+## Boundary
+
+Use [the header](include/burdettie_macho.h) from the same checkout as the library. Each entry point accepts borrowed buffers for one call. The caller guarantees valid storage, length, alignment, initialization of inputs, stable input bytes and non-overlap with writable outputs. The ABI checks sizes, counts, nulls, alignment and arithmetic. It cannot validate arbitrary foreign pointers. Discard output after any error.
+
+1. Supply the actual file length and a bounded table prefix. The reader returns up to 64 usable rows in file order, preserving original indices. The consumer chooses a CPU, subtype and fallback policy.
+2. After admission, verify the selected row on the descriptor used for mapping. Provide a private copy of the thin header and exactly its command bytes. Supply the selected slice length independently of the buffer length. A successful inspection yields the reservation base and span plus command offsets relative to the first command. The consumer handles executable type, CPU-specific thread state, entry selection and dyld.
+3. Choose placement in the host. Supply relocated addresses and the slice's absolute file offset for each layout. The result describes direct or copied pages, zero-fill and whole anonymous pages. For a copy, allocate the entire page range anonymously. For a direct mapping, start the anonymous suffix at `anonymous_start`.
+4. Pass nonempty page intervals with consumer-defined bits for the protection union. Provide twice the input count in output capacity. Gaps have no run. A run with zero rights is distinct from a gap. The caller owns all system calls, cleanup and sealing.
+
+The v1 contract limits each image to 64 mapped segments. All ranges are half-open. Segment file bounds apply to the selected slice. Debug-only zero-VM segments and page zero are excluded from the reservation. Acceptance establishes structural eligibility only. The loader retains its signing, execution and emulator decisions.
+
+The reader is safe Rust. Raw pointer conversions, the panic handler and the no-heap policy live in this private archive. The archive uses `no_std` and rejects allocation requests. A panic or attempted infallible heap allocation terminates the process. Expected input errors return statuses. No paths, file descriptors, callbacks, unwind frames, allocator ownership or Rust containers cross the ABI. Do not combine the archive with another Rust runtime without a separate linkage review.

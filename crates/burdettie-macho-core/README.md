@@ -24,3 +24,11 @@ fn inspect(file: &[u8], requested_cpu: u32) -> Result<Option<u32>, Error> {
 - Image accepts a thin header plus its complete declared command area. Iterate commands to completion and propagate errors. Segment decoding and symbol traversal are opt-in. Supply the same complete thin slice when visiting symbols. Missing or invalid symbol names produce None.
 - File offsets are relative to the selected slice. Treat input bytes as immutable for the lifetime of all views. These are structural checks only. No signing, platform policy, execution admission, mapping, address placement or fixups are performed.
 - Test with `cargo test -p burdettie-macho-core --locked` from the workspace. The synthetic tests require no SDK. MIT or Apache-2.0 at your option.
+
+## Loader-facing helpers
+
+`Command::check_loader_record` adds width, alignment, section, thread-payload, path and fixed-command checks for loaders. Use it on every command before acting on the image. The report reader can still preserve an opaque command. Architecture-specific thread flavors, CPU policy and dynamic linking belong to the caller.
+
+The `mapping` module computes checked extents, contiguous reservations, zero-fill ranges and protection intervals without allocating or performing system calls. Use `Span` for the unslid image, then call `Extent::layout` with a relocated address and the actual slice offset. The host page size controls mappings. The tail alignment controls guest coverage, with 1 for a byte-precise end. Both must be powers of two. `protection_runs` unions overlapping bits, coalesces adjacent identical runs and skips gaps. Its work scales quadratically with the number of segments and independently of the number of pages. Apply a consumer-specific segment limit to untrusted inputs.
+
+The [private C adapter](../burdettie-macho-ffi) builds separately. It is unnecessary for Rust callers.

@@ -17,7 +17,7 @@
 use std::ptr;
 use std::sync::Arc;
 
-use macho_map::{MapRegion, MappingPlan};
+use macho_map::{protection_runs, MapRegion, MappingPlan, Run, Span};
 use macho_types::segment::VmProt;
 use platform_core::memory::MemoryMapper;
 use platform_core::unwind::UnwindRegistry;
@@ -32,7 +32,7 @@ pub struct MappedSegment {
     pub name: String,
     /// Base address of this segment within the contiguous region.
     pub base: *mut u8,
-    /// Size of this segment (page-aligned).
+    /// Bytes from the segment start to its final host page boundary.
     pub size: usize,
     /// Original vmaddr from the Mach-O.
     pub vmaddr: u64,
@@ -99,7 +99,7 @@ impl MappedImage {
         let regions: Vec<&MapRegion> = plan
             .regions
             .iter()
-            .filter(|r| r.segment_name != "__PAGEZERO")
+            .filter(|r| r.segment_name != "__PAGEZERO" && r.vmsize != 0)
             .collect();
 
         if regions.is_empty() {
@@ -113,43 +113,28 @@ impl MappedImage {
             });
         }
 
-        // Validate file bounds for all regions upfront
+        // Check both the source slice and the destination before the first
+        // allocation. MappingPlan can also come from an external report.
+        let mut span = Span::default();
         for region in &regions {
-            if region.filesize > 0 {
-                let end = region.fileoff + region.filesize;
-                if end > binary_data.len() as u64 {
-                    return Err(ExecError::SegmentOutOfBounds {
-                        segment: region.segment_name.clone(),
-                        fileoff: region.fileoff,
-                        filesize: region.filesize,
-                        binary_len: binary_data.len() as u64,
-                    });
-                }
-            }
-        }
-
-        // Compute the virtual address range
-        let min_vmaddr =
-            regions
-                .iter()
-                .map(|r| r.vmaddr)
-                .min()
-                .ok_or_else(|| ExecError::MmapFailed {
-                    segment: "contiguous_region".to_string(),
-                    source: std::io::Error::other("no loadable segments found"),
+            span.include(region.extent(), binary_data.len() as u64)
+                .map_err(|_| ExecError::SegmentOutOfBounds {
+                    segment: region.segment_name.clone(),
+                    fileoff: region.fileoff,
+                    filesize: region.filesize,
+                    binary_len: binary_data.len() as u64,
                 })?;
-        let max_vm_end = regions
-            .iter()
-            .map(|r| r.vmaddr + r.vmsize)
-            .max()
-            .ok_or_else(|| ExecError::MmapFailed {
-                segment: "contiguous_region".to_string(),
-                source: std::io::Error::other("no loadable segments found"),
-            })?;
-        let total_vm_span = (max_vm_end - min_vmaddr) as usize;
-
-        // Round up to page boundary
-        let alloc_size = (total_vm_span + page_size - 1) & !(page_size - 1);
+        }
+        let invalid = || ExecError::MmapFailed {
+            segment: "contiguous_region".into(),
+            source: std::io::Error::other("invalid image span or page size"),
+        };
+        let bounds = span.reservation(page_size as u64).map_err(|_| invalid())?;
+        let min_vmaddr = bounds.start;
+        let alloc_size = usize::try_from(bounds.end - bounds.start).map_err(|_| invalid())?;
+        if alloc_size > isize::MAX as usize {
+            return Err(invalid());
+        }
 
         // Allocate one contiguous image region (memfd-backed on Linux for
         // proper W^X support, anonymous on macOS).
@@ -159,19 +144,25 @@ impl MappedImage {
                 segment: "contiguous_region".to_string(),
                 source: std::io::Error::other(e.to_string()),
             })?;
-        let slide = alloc_base as i64 - min_vmaddr as i64;
+        let slide = (alloc_base as u64).wrapping_sub(min_vmaddr).cast_signed();
 
         // Place each segment at its correct relative offset
         let mut segments = Vec::with_capacity(regions.len());
         for region in &regions {
             let offset_in_alloc = (region.vmaddr - min_vmaddr) as usize;
+            // SAFETY: the validated span contains this nonempty segment.
+            // The mapper returned a writable allocation of the rounded span.
             let seg_base = unsafe { alloc_base.add(offset_in_alloc) };
-            let seg_size = (region.vmsize as usize + page_size - 1) & !(page_size - 1);
+            // Do not round an unaligned segment beyond the allocation.
+            let end = offset_in_alloc + region.vmsize as usize;
+            let seg_size = end.next_multiple_of(page_size) - offset_in_alloc;
 
             // Copy file-backed data
             if region.filesize > 0 {
                 let src = &binary_data
                     [region.fileoff as usize..(region.fileoff + region.filesize) as usize];
+                // SAFETY: validate limited the source to binary_data and
+                // the copy to vmsize. The new allocation is disjoint.
                 unsafe {
                     ptr::copy_nonoverlapping(src.as_ptr(), seg_base, src.len());
                 }
@@ -224,49 +215,41 @@ impl MappedImage {
     /// page.  In that case the page receives the **union** of the
     /// segments' declared permissions so that no segment loses access.
     pub fn protect(&self) -> Result<(), ExecError> {
-        let page_size = self.mapper.page_size();
-        self.protect_page_aware(page_size)
+        self.protect_page_aware(false)
     }
 
     /// Internal page-aware protection implementation.
-    fn protect_page_aware(&self, page_size: usize) -> Result<(), ExecError> {
-        use std::collections::BTreeMap;
-        let page_mask = !(page_size - 1);
-
-        // Collect per-page protection requirements across all segments.
-        let mut page_prots: BTreeMap<usize, Protection> = BTreeMap::new();
-        for seg in &self.segments {
-            let seg_start = seg.base as usize;
-            let seg_end = seg_start + seg.size;
-            let prot = vmprot_to_protection(seg.protection);
-
-            let first_page = seg_start & page_mask;
-            let last_page_end = (seg_end + page_size - 1) & page_mask;
-            let mut page = first_page;
-            while page < last_page_end {
-                let entry = page_prots.entry(page).or_insert(Protection::NONE);
-                *entry = entry.union(prot);
-                page += page_size;
-            }
+    fn protect_page_aware(&self, executable_only: bool) -> Result<(), ExecError> {
+        let page_size = self.mapper.page_size();
+        if !page_size.is_power_of_two() {
+            return Err(ExecError::MprotectFailed {
+                segment: "contiguous_region".into(),
+                source: std::io::Error::other("invalid host page size"),
+            });
         }
-
-        // Coalesce contiguous pages with identical protections into single
-        // mprotect calls to minimise syscalls.
-        let mut iter = page_prots.iter().peekable();
-        while let Some((&start, &prot)) = iter.next() {
-            let mut end = start + page_size;
-            while let Some(&&next_addr) = iter.peek().map(|(a, _)| a) {
-                if next_addr == end {
-                    if let Some((_, &next_prot)) = iter.peek() {
-                        if next_prot == prot {
-                            end += page_size;
-                            iter.next();
-                            continue;
-                        }
-                    }
-                }
-                break;
+        let mut ranges = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            if executable_only && !seg.protection.contains(VmProt::EXECUTE) {
+                continue;
             }
+            let start = seg.base as usize;
+            let end = start
+                .checked_add(seg.size)
+                .and_then(|end| end.checked_next_multiple_of(page_size))
+                .ok_or_else(|| ExecError::MprotectFailed {
+                    segment: seg.name.clone(),
+                    source: std::io::Error::other("invalid page range"),
+                })?;
+            ranges.push(Run {
+                start: (start & !(page_size - 1)) as u64,
+                end: end as u64,
+                bits: seg.protection.bits(),
+            });
+        }
+        for run in protection_runs(&ranges) {
+            let start = run.start as usize;
+            let end = run.end as usize;
+            let prot = vmprot_to_protection(VmProt::from_bits_truncate(run.bits));
             self.mapper
                 .protect(start as *mut u8, end - start, prot)
                 .map_err(|e| ExecError::MprotectFailed {
@@ -283,18 +266,7 @@ impl MappedImage {
     /// __DATA_CONST must stay writable for C++ static initializer writes.
     /// After constructors, call `protect()` to finalize __DATA_CONST → R.
     pub fn protect_executable(&self) -> Result<(), ExecError> {
-        for seg in &self.segments {
-            let declared = vmprot_to_protection(seg.protection);
-            if declared.execute {
-                self.mapper
-                    .protect(seg.base, seg.size, declared)
-                    .map_err(|e| ExecError::MprotectFailed {
-                        segment: seg.name.clone(),
-                        source: std::io::Error::other(e.to_string()),
-                    })?;
-            }
-        }
-        Ok(())
+        self.protect_page_aware(true)
     }
 
     /// Get the base address of __TEXT for computing entry point addresses.

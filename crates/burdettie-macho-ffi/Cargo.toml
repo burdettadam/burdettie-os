@@ -1,0 +1,26 @@
+[package]
+name = "burdettie-macho-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Private static Mach-O reader ABI for native Linux hosts"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+burdettie-macho-core = { path = "../burdettie-macho-core" }
+
+# Keep the host adapter's offline build independent of the OS dependency graph.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"

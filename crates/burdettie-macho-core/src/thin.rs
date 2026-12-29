@@ -100,6 +100,11 @@ impl<'a> Image<'a> {
             })?;
             rest = &rest[cmd.raw_data().len()..];
             if i + 1 == self.header.count as usize && !rest.is_empty() {
+                // A shortened final thread record leaves its missing words
+                // outside cmdsize. Keep this distinct from generic padding.
+                if cmd.cmd() == macho::LC_UNIXTHREAD && check_thread(cmd, self.order).is_err() {
+                    return Err(Error::TruncatedThread);
+                }
                 return Err(Error::InvalidCommands);
             }
             Ok(Command(cmd, self.order, self.header.reserved.is_some()))
@@ -261,6 +266,68 @@ fn symbols<'a, H: MachHeader<Endian = Order>>(
             desc: row.n_desc(order).0,
             value: row.n_value(order).into(),
         });
+    }
+    Ok(())
+}
+
+impl<'a> Command<'a> {
+    /// Check the payloads used by an executable loader. Retain opaque commands
+    /// for dyld. CPU-specific thread flavors remain a backend decision.
+    pub fn check_loader_record(self) -> Result<Option<Segment<'a>>, Error> {
+        use object::read::macho::LoadCommandVariant as V;
+        let short = Error::TruncatedCommand;
+        if !self.size().is_multiple_of(if self.2 { 8 } else { 4 }) {
+            return Err(Error::InvalidCommands);
+        }
+        match self.0.cmd() {
+            macho::LC_SEGMENT | macho::LC_SEGMENT_64 => {
+                if (self.0.cmd() == macho::LC_SEGMENT_64) != self.2 {
+                    return Err(Error::InvalidSegment);
+                }
+                return self.segment().map(Some);
+            }
+            macho::LC_LOAD_DYLINKER => {
+                let V::LoadDylinker(d) = self.0.variant().map_err(|_| short)? else {
+                    return Err(Error::InvalidPath);
+                };
+                if (d.name.offset.get(self.1) as usize) < size_of_val(d)
+                    || self
+                        .0
+                        .string(self.1, d.name)
+                        .map_err(|_| Error::InvalidPath)?
+                        .is_empty()
+                {
+                    return Err(Error::InvalidPath);
+                }
+            }
+            macho::LC_UNIXTHREAD => {
+                check_thread(self.0, self.1)?;
+            }
+            macho::LC_MAIN
+            | macho::LC_UUID
+            | macho::LC_VERSION_MIN_MACOSX
+            | macho::LC_VERSION_MIN_IPHONEOS
+            | macho::LC_VERSION_MIN_TVOS
+            | macho::LC_VERSION_MIN_WATCHOS => {
+                self.0.variant().map_err(|_| short)?;
+            }
+            macho::LC_BUILD_VERSION => {
+                self.0.build_version(self.1).map_err(|_| short)?;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+/// Bound the initial thread state. The architecture backend still checks
+/// its flavor, required register count and program counter.
+fn check_thread(cmd: LoadCommandData<'_, Order>, order: Order) -> Result<(), Error> {
+    let short = Error::TruncatedThread;
+    let (_, words) = cmd.unix_thread().map_err(|_| short)?.ok_or(short)?;
+    let count = words.get(4..8).and_then(|b| b.first_chunk()).ok_or(short)?;
+    if order.read_u32(*count) as usize > (words.len() - 8) / 4 {
+        return Err(Error::InvalidThread);
     }
     Ok(())
 }

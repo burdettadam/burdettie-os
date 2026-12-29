@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fat;
+pub mod mapping;
 mod thin;
 pub use fat::{is_fat, Candidate, Universal};
 pub use thin::{Command, Header, Image, Section, Segment, Symbol};
@@ -16,6 +17,11 @@ pub enum Error {
     InvalidCommands,
     ShortCommand(u32),
     InvalidSegment,
+    InvalidLayout,
+    InvalidPath,
+    TruncatedCommand,
+    TruncatedThread,
+    InvalidThread,
     InvalidSymbols,
 }
 

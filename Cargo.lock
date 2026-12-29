@@ -2645,6 +2645,7 @@ dependencies = [
 name = "macho-map"
 version = "0.1.0"
 dependencies = [
+ "burdettie-macho-core",
  "macho-fixtures",
  "macho-parse",
  "macho-types",

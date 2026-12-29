@@ -43,3 +43,27 @@ The seven-package test run reported 544 passed and zero failed. Some existing te
 Serializing parse_auto with both ARM64 and x86-64 preferences on simple_cli, constructor_test, the universal fixture and both constituent thin binaries produced ten byte-identical reports against the baseline (91,368 bytes including line endings). The packaged archive was unpacked outside the workspace and consumed offline from an independent Cargo project. That project selected each architecture from a 48-byte prefix, then read sections from the full slice. No package was published.
 
 Before a future Darling trial, verify the full rootless control, profile-specific selector parity and lifetime rules with a private adapter. Preserve signing, address placement, mapping, server state, emulation and dyld ownership in Darling. Structural decode success is never execution admission.
+
+## Host-only follow-up
+
+The [private static library](../../crates/burdettie-macho-ffi) and the [isolated Darling trial](https://github.com/burdettadam/darling/tree/work/macho-rust-adapter) exercise the next stages at the host boundary. The runtime qualification gate above remains open. The fork trial starts at a1d7b526fbac2305b0b2522687cc354aa699b844. No sudo-swap commits or Apple binaries are inputs.
+
+The safe core owns structural validation and arithmetic. The OS mapper reuses checked image spans and protection intervals. Its executor now rejects file overrun, a copy larger than the destination and address wrap before allocating. It handles unsorted segments and partial first pages. The former per-page ordered map and separate executable-only protection loop have been removed. The host ABI borrows caller storage, has no heap and links neither macho-exec nor the Burdettie OS application. The C consumer still performs admission, CPU routing, mapping, protection, sealing and handoff.
+
+### Local evidence
+
+| Check | Observation |
+|---|---|
+| Seven-package command above, with ARM64 fixtures and a two-architecture FAT file | 549 passing test results. The 11 unconditional core tests also passed in release. Existing fixture-dependent tests can still return early. |
+| Executor on Linux x86-64 | 124 passing with native x86-64 fixtures and 6 interpreter tests with ARM64 fixtures. Both the base and the branch fail if the native entry test directly calls an ARM64 fixture on x86-64. |
+| Executor on GNU/Linux AArch64 via QEMU user mode | 133 passing with ARM64 fixtures. This includes three architecture-specific tests. |
+| Parser, map and private archive | Cargo check completed for i686 and AArch64 GNU/Linux. Core packaged and verified offline. Clippy with warnings denied passed for the core and archive. |
+| C boundary | The standalone C test passed on Linux x86-64 and under AArch64 emulation. The host C harness also passed ASan and UBSan with leak detection disabled in the traced environment. The Rust archive was built in release mode without sanitizer instrumentation. |
+| Compiled inputs | The ABI returned matching command offsets and CPU metadata on eight locally built thin executables and libraries. |
+| Darling host checks | Fork FAT selection and the i386 loader retained the original 36 and 24 PASS lines. Applying only the decoder substitution to upstream b34b3337345d2c201ef5319df749b111e5f036dc in a temporary checkout preserved its 73 PASS lines, including PowerPC policy. |
+
+For the executor checks, use the source files in simple_cli, constructor_test and dylib_chain. Cross-compile with Zig 0.13 cc at -O0, then link using LLD's Darwin flavor for macOS 13, chained fixups, ad hoc signatures and the Zig libSystem stub. Follow the install names and runpaths in scripts/build_fixtures.sh. On Linux x86-64 build those three fixture sets as x86-64 for `cargo test --locked -p macho-exec -- --skip interpreted_`. Rebuild them as ARM64 for `cargo test --locked -p macho-exec --test entry_tests -- interpreted_` and for the complete AArch64 run. Keep generated binaries outside version control. A static musl environment cannot stand in for the GNU dynamic-symbol tests.
+
+### Decision
+
+Keep the adapter opt-in. The host experiments do not establish complete guest execution, a startup-time result, backend parity or native large-page support. Retain the C reference path until the matching rootless runtime, native ARM64 and legacy execution tests pass. Independent changes can then be proposed for FAT decoding, command validation and page planning in that order. Shared-cache adoption, Android support and changes to the execution lifecycle are outside this trial.
