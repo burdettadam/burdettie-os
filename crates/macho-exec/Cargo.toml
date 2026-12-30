@@ -6,6 +6,10 @@ edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
 
+[features]
+# Linux experiment. Keep eager loading as the production default.
+defer-libarchive = []
+
 [dependencies]
 macho-types    = { workspace = true }
 macho-parse    = { workspace = true }

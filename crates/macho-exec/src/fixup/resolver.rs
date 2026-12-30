@@ -35,6 +35,13 @@ impl PreloadState {
         Self { once: Once::new() }
     }
 
+    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+    fn preload_for_symbol(&self, host: &dyn HostSymbolResolver, symbol: &str) {
+        if symbol.starts_with("archive_") {
+            self.preload(host, &[LINUX_LIBARCHIVE]);
+        }
+    }
+
     fn preload(&self, host: &dyn HostSymbolResolver, libraries: &[&str]) {
         self.once.call_once(|| {
             for lib in libraries {
@@ -47,6 +54,9 @@ impl PreloadState {
         });
     }
 }
+
+#[cfg(target_os = "linux")]
+const LINUX_LIBARCHIVE: &str = "libarchive.so.13";
 
 static PRELOAD_STATE: PreloadState = PreloadState::new();
 
@@ -126,7 +136,8 @@ impl StubResolver {
         "libbz2.so.1.0",
         "liblzma.so.5",
         "libz.so.1",
-        "libarchive.so.13",
+        #[cfg(not(feature = "defer-libarchive"))]
+        LINUX_LIBARCHIVE,
         // LibreSSL 3.3.6 — ABI-matching the macOS /usr/bin/openssl binary.
         // Built natively in Docker; see Dockerfile.burdettie libressl-builder stage.
         "/opt/libressl/lib/libcrypto.so",
@@ -232,6 +243,12 @@ impl StubResolver {
             }
         }
 
+        // Only a permitted, normalized lookup can trigger the optional open.
+        #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+        {
+            static ARCHIVE: PreloadState = PreloadState::new();
+            ARCHIVE.preload_for_symbol(self.host.as_ref(), c_name);
+        }
         let addr = self.host.resolve_in(self.handle, c_name);
         match addr {
             Some(ptr) => Some(ptr as u64),
@@ -1423,6 +1440,7 @@ mod tests {
     #[derive(Default)]
     struct CountingHostResolver {
         open_library_calls: AtomicUsize,
+        missing: bool,
     }
 
     impl CountingHostResolver {
@@ -1442,7 +1460,7 @@ mod tests {
 
         fn open_library(&self, _path: &str) -> Option<*mut ()> {
             self.open_library_calls.fetch_add(1, Ordering::SeqCst);
-            Some(NonNull::<()>::dangling().as_ptr())
+            (!self.missing).then_some(NonNull::<()>::dangling().as_ptr())
         }
 
         fn default_handle(&self) -> *mut () {
@@ -1496,6 +1514,28 @@ mod tests {
         preload_state.preload(&host, &libraries);
 
         assert_eq!(host.open_library_calls(), libraries.len());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+    #[test]
+    fn archive_open_waits_for_first_use_and_is_attempted_once() {
+        assert!(!StubResolver::LINUX_PRELOAD_LIBRARIES.contains(&LINUX_LIBARCHIVE));
+        for missing in [false, true] {
+            let state = PreloadState::new();
+            let host = CountingHostResolver {
+                missing,
+                ..Default::default()
+            };
+            state.preload_for_symbol(&host, "printf");
+            assert_eq!(host.open_library_calls(), 0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| state.preload_for_symbol(&host, "archive_version_number"));
+                }
+            });
+            state.preload_for_symbol(&host, "archive_read_new");
+            assert_eq!(host.open_library_calls(), 1);
+        }
     }
 
     #[test]

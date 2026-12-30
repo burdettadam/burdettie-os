@@ -45,6 +45,7 @@ objc-runtime   = { workspace = true }
 env_logger     = { workspace = true }
 
 [features]
+defer-libarchive = ["macho-exec/defer-libarchive"]
 default = ["host-dialogs"]
 host-dialogs = ["cf-lite/host-dialogs"]
 

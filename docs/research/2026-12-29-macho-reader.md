@@ -2,6 +2,8 @@
 
 **Decision** — Adopt [object 0.41.1](https://docs.rs/crate/object/0.41.1) for the low-level format reader. Keep policy and owned reports in the consumer. This checkpoint covers Burdettie OS on Linux x86-64 with Rust 1.93.0. It does not authorize a Darling runtime change.
 
+See [local development timings and the opt-in Linux resolver experiment](2026-12-30-macho-development.md) for the follow-up measurements.
+
 ## Controls
 
 | Source | Revision | Local evidence |
