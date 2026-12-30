@@ -7,6 +7,7 @@ license.workspace      = true
 rust-version.workspace = true
 
 [dependencies]
+clap           = { workspace = true }
 macho-runtime  = { workspace = true }
 runtime-diagnostics = { workspace = true }
 serde          = { workspace = true }

@@ -96,6 +96,29 @@ esac
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("3 fixture comparisons failed", mismatch.stderr)
 
+    def test_matrix_publishes_only_one_successful_sample_set(self):
+        self.script(self.bin / "cargo", """
+echo "$*" >> calls
+echo "guest output"
+[[ "$1" == run ]]
+[[ "${@: -2:1}" == --json-output ]]
+echo '[{"trial":1}]' > "${@: -1}"
+exit "${STATUS:-0}"
+""")
+        args = ("perf_matrix.sh", "--fixture", "one app", "--json")
+        proc = self.invoke(*args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
+        self.assertEqual(json.loads(proc.stdout), [{"trial": 1}])
+        self.assertIn("guest output", proc.stderr)
+        target = self.root / "custom target"
+        [saved] = target.glob("perf-matrix-*.json")
+        self.assertEqual(saved.read_text(), proc.stdout)
+        failure = self.invoke(*args, STATUS="7")
+        self.assertEqual(failure.returncode, 7)
+        self.assertEqual(failure.stdout, "")
+        self.assertEqual(list(target.iterdir()), [saved])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,137 +1,177 @@
-//! perf-bench — Performance matrix comparing loader overhead against Apple's native stack.
-//!
-//! Usage:
-//!   cargo run -p perf-bench --release                    # benchmark all corpus tools
-//!   cargo run -p perf-bench --release -- --warmup 3      # with warmup iterations
-//!   cargo run -p perf-bench --release -- --json          # JSON output for CI
-//!   cargo run -p perf-bench --release -- --filter cache   # filter by name
-//!   cargo run -p perf-bench --release -- --iterations 5  # average over N runs
+//! Measure the in-process loader against a direct process launch when available.
 
-#![allow(clippy::print_stderr)] // CLI tool uses stderr for progress output
+#![allow(clippy::print_stderr)] // Keep progress and diagnostics off stdout.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use clap::Parser;
+use macho_runtime::ShimSet;
 use perf_bench::matrix::{self, ToolBenchmark};
 use perf_bench::timing;
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    let warmup = parse_flag(&args, "--warmup").unwrap_or(1);
-    let iterations = parse_flag(&args, "--iterations").unwrap_or(3);
-    let json_output = args.iter().any(|a| a == "--json");
-    let filter: Option<&str> = args
-        .iter()
-        .position(|a| a == "--filter")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str);
-
-    let corpus = discover_corpus();
-    if corpus.is_empty() {
-        eprintln!("No corpus tools found. Run corpus/build_corpus.sh first.");
-        std::process::exit(1);
-    }
-
-    let tools: Vec<(String, PathBuf)> = if let Some(pat) = filter {
-        corpus
-            .into_iter()
-            .filter(|(name, _)| name.contains(pat))
-            .collect()
-    } else {
-        corpus
-    };
-
-    eprintln!(
-        "Benchmarking {} corpus tools ({warmup} warmup + {iterations} measured iterations)...",
-        tools.len()
-    );
-
-    let mut benchmarks: Vec<ToolBenchmark> = Vec::new();
-
-    for (name, binary) in &tools {
-        eprint!("  {name:<24} ");
-
-        // ── Native baseline (run binary directly) ───────────────────
-        // Warmup native
-        for _ in 0..warmup {
-            let _ = run_native(binary);
-        }
-        // Measured native
-        let mut native_durations = Vec::with_capacity(iterations);
-        for _ in 0..iterations {
-            native_durations.push(run_native(binary));
-        }
-        let native_avg = average_duration(&native_durations);
-
-        // ── Loader execution (through our pipeline) ─────────────────
-        // Warmup loader
-        for _ in 0..warmup {
-            let _ = timing::timed_load_and_run(binary);
-        }
-        // Measured loader
-        let mut loader_timings = Vec::new();
-        let mut last_result = None;
-        for _ in 0..iterations {
-            match timing::timed_load_and_run(binary) {
-                Ok((result, t)) => {
-                    last_result = Some(result);
-                    loader_timings.push(t);
-                }
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    break;
-                }
-            }
-        }
-
-        if loader_timings.is_empty() {
-            eprintln!("skipped (loader failed)");
-            continue;
-        }
-
-        let avg_timing = average_timing(&loader_timings);
-        let Some(result) = last_result else { continue };
-        let ratio = avg_timing.overhead_ratio(native_avg);
-
-        let ratio_str = if ratio.is_infinite() {
-            "∞x".to_string()
-        } else {
-            format!("{ratio:.1}x")
-        };
-        eprintln!(
-            "native={:>8}  loader={:>8}  overhead={ratio_str}",
-            fmt_dur(native_avg),
-            fmt_dur(avg_timing.total),
-        );
-
-        benchmarks.push(ToolBenchmark {
-            name: name.clone(),
-            native_duration: native_avg,
-            loader_timing: avg_timing,
-            exit_code: result.exit_code,
-            passed: result.exit_code == 0,
-            images_loaded: result.images_loaded,
-            shims_installed: result.shims_installed,
-        });
-    }
-
-    if json_output {
-        println!("{}", matrix::export_json(&benchmarks));
-    } else {
-        matrix::print_matrix(&benchmarks);
-    }
+#[derive(Parser)]
+#[command(about = "Measure a trusted Mach-O fixture or a selection of corpus tools")]
+struct Args {
+    /// Untimed launches per tool and backend.
+    #[arg(long, default_value_t = 1)]
+    warmup: u32,
+    /// Successful launches required per measurement.
+    #[arg(long, default_value = "3")]
+    iterations: NonZeroU32,
+    /// Select tools by name substring.
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    filter: Option<String>,
+    /// Benchmark one source-built input directly without building the corpus.
+    #[arg(long, conflicts_with = "filter")]
+    fixture: Option<PathBuf>,
+    /// Only for an explicit C fixture without ObjC, Foundation or CoreGraphics.
+    #[arg(long, requires = "fixture", conflicts_with = "filter")]
+    c_only: bool,
+    /// Emit machine-readable results.
+    #[arg(long)]
+    json: bool,
+    /// Separate JSON from guest stdout when called by the matrix script.
+    #[arg(long, requires = "json", hide = true)]
+    json_output: Option<PathBuf>,
 }
 
-/// Run a corpus binary natively and return wall-clock duration.
-fn run_native(binary: &std::path::Path) -> Duration {
+fn main() -> Result<(), String> {
+    let args = Args::parse();
+    let mut tools = if let Some(fixture) = &args.fixture {
+        // Direct execution must use the same file as the loader, even for a bare name.
+        let path = fixture
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", fixture.display()))?;
+        vec![(fixture.display().to_string(), path)]
+    } else {
+        discover_corpus()
+    };
+    if let Some(pattern) = &args.filter {
+        tools.retain(|(name, _)| name.contains(pattern));
+    }
+    if tools.is_empty() {
+        return Err("no matching corpus tools, check --filter and corpus/build_corpus.sh".into());
+    }
+
+    let mut shims = ShimSet::default();
+    if args.c_only {
+        shims.objc = false;
+        shims.foundation = false;
+        shims.cg = false;
+    }
+    eprintln!(
+        "Benchmarking {} tools ({} warmup + {} measured, {} shims)",
+        tools.len(),
+        args.warmup,
+        args.iterations,
+        if args.c_only { "C-only" } else { "default" }
+    );
+
+    let mut benchmarks = Vec::new();
+    let mut failed = 0;
+    for (name, binary) in tools {
+        let (native_duration, native_trials) = match measure(&args, || run_native(&binary)) {
+            Ok(times) => (
+                Some(times.iter().sum::<Duration>() / args.iterations.get()),
+                times.len(),
+            ),
+            Err((count, error)) => {
+                eprintln!("{name}: native unavailable after {count} measured launches ({error})");
+                (None, count)
+            }
+        };
+
+        let mut metadata = None;
+        let timings = measure(&args, || {
+            let (result, timing) = timing::timed_load_and_run_with_shims(&binary, &shims)?;
+            if result.exit_code != 0 {
+                return Err(format!("guest exited with {}", result.exit_code));
+            }
+            metadata = Some((
+                result.exit_code,
+                result.images_loaded,
+                result.shims_installed,
+            ));
+            Ok(timing)
+        });
+        let timings = match timings {
+            Ok(times) => times,
+            Err((count, error)) => {
+                eprintln!("{name}: loader failed after {count} measured launches ({error})");
+                failed += 1;
+                continue;
+            }
+        };
+        let (exit_code, images_loaded, shims_installed) =
+            metadata.ok_or("missing loader result")?;
+        let row = ToolBenchmark {
+            name,
+            native_duration,
+            native_trials,
+            loader_trials: timings.len(),
+            c_only: args.c_only,
+            loader_timing: average_timing(&timings),
+            exit_code,
+            passed: exit_code == 0,
+            images_loaded,
+            shims_installed,
+        };
+        eprintln!(
+            "{:<24} native={:>8}  loader={:>8}  ratio={}",
+            row.name,
+            row.native_label(),
+            matrix::fmt_duration(row.loader_timing.total),
+            row.ratio_label()
+        );
+        benchmarks.push(row);
+    }
+
+    if !args.json {
+        matrix::print_matrix(&benchmarks);
+    }
+    if failed != 0 {
+        return Err(format!("{failed} loader benchmarks failed"));
+    }
+    if args.json {
+        let json = matrix::export_json(&benchmarks).map_err(|e| e.to_string())?;
+        if let Some(path) = args.json_output {
+            std::fs::write(path, format!("{json}\n")).map_err(|e| e.to_string())?;
+        } else {
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+/// Discard the whole sample set on failure, including during warmup.
+fn measure<T>(
+    args: &Args,
+    mut launch: impl FnMut() -> Result<T, String>,
+) -> Result<Vec<T>, (usize, String)> {
+    for _ in 0..args.warmup {
+        launch().map_err(|e| (0, format!("warmup: {e}")))?;
+    }
+    let mut samples = Vec::new();
+    for _ in 0..args.iterations.get() {
+        samples.push(launch().map_err(|e| (samples.len(), e))?);
+    }
+    Ok(samples)
+}
+
+fn run_native(binary: &Path) -> Result<Duration, String> {
     let start = Instant::now();
-    let _ = Command::new(binary)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    start.elapsed()
+    let status = Command::new(binary)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(status.to_string());
+    }
+    Ok(start.elapsed())
 }
 
 /// Discover corpus tool binaries (corpus/<name>/app).
@@ -167,40 +207,11 @@ fn discover_corpus() -> Vec<(String, PathBuf)> {
     tools
 }
 
-fn parse_flag(args: &[String], flag: &str) -> Option<usize> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-}
-
-fn average_duration(durations: &[Duration]) -> Duration {
-    if durations.is_empty() {
-        return Duration::ZERO;
-    }
-    let total: Duration = durations.iter().sum();
-    #[allow(clippy::cast_possible_truncation)]
-    let n = durations.len() as u32;
-    total / n
-}
-
 fn average_timing(timings: &[timing::PhaseTiming]) -> timing::PhaseTiming {
     #[allow(clippy::cast_possible_truncation)]
     let n = timings.len() as u32;
     if n == 0 {
-        return timing::PhaseTiming {
-            total: Duration::ZERO,
-            parse: Duration::ZERO,
-            security: Duration::ZERO,
-            map_images: Duration::ZERO,
-            fixups: Duration::ZERO,
-            objc_registration: Duration::ZERO,
-            protect: Duration::ZERO,
-            initialize: Duration::ZERO,
-            execution: Duration::ZERO,
-            map_images_breakdown: timing::PhaseBreakdown::default(),
-            objc_registration_breakdown: timing::PhaseBreakdown::default(),
-        };
+        return timing::PhaseTiming::default();
     }
     timing::PhaseTiming {
         total: timings.iter().map(|t| t.total).sum::<Duration>() / n,
@@ -230,7 +241,7 @@ fn average_breakdown<'a>(
         std::collections::BTreeMap::new();
     let mut counter_sums: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
-    let mut count = 0u128;
+    let mut count = 0u64;
 
     for breakdown in breakdowns {
         if breakdown.is_empty() {
@@ -253,7 +264,7 @@ fn average_breakdown<'a>(
         .into_iter()
         .map(|(name, total)| timing::SubphaseTiming {
             name,
-            micros: total / count,
+            micros: total / u128::from(count),
         })
         .collect();
     timings.sort_by(|a, b| b.micros.cmp(&a.micros));
@@ -262,20 +273,59 @@ fn average_breakdown<'a>(
         .into_iter()
         .map(|(name, total)| timing::CounterMetric {
             name,
-            value: total / count as u64,
+            value: total / count,
         })
         .collect();
 
     timing::PhaseBreakdown { timings, counters }
 }
 
-fn fmt_dur(d: Duration) -> String {
-    let us = d.as_micros();
-    if us < 1_000 {
-        format!("{us}µs")
-    } else if us < 1_000_000 {
-        format!("{:.2}ms", d.as_secs_f64() * 1_000.0)
-    } else {
-        format!("{:.2}s", d.as_secs_f64())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_samples_and_explicit_c_selection() {
+        assert!(Args::try_parse_from(["bench", "--iterations", "0"]).is_err());
+        assert!(Args::try_parse_from(["bench", "--c-only"]).is_err());
+        assert!(Args::try_parse_from(["bench", "--c-only", "--filter", "fixture"]).is_err());
+        assert!(Args::try_parse_from(["bench", "--c-only", "--fixture", "app"]).is_ok());
+    }
+
+    #[test]
+    fn failed_warmup_and_incomplete_runs_have_no_average() {
+        let args = Args::parse_from(["bench", "--warmup", "1", "--iterations", "2"]);
+        for failure in 1..=3 {
+            let mut launches = 0;
+            let result = measure(&args, || {
+                launches += 1;
+                if launches == failure {
+                    Err("failed".into())
+                } else {
+                    Ok(launches)
+                }
+            });
+            assert_eq!(launches, failure);
+            assert_eq!(
+                result.err().map(|(count, _)| count),
+                Some(usize::from(failure == 3))
+            );
+        }
+        let mut launches = 0;
+        assert_eq!(
+            measure(&args, || {
+                launches += 1;
+                Ok(launches)
+            }),
+            Ok(vec![2, 3])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_successful_native_exits_count() {
+        assert!(run_native(Path::new("/usr/bin/true")).is_ok());
+        assert!(run_native(Path::new("/usr/bin/false")).is_err());
+        assert!(run_native(Path::new("/dev/null/no-program")).is_err());
     }
 }

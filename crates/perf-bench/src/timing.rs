@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use macho_runtime::typestate::Loader;
-use macho_runtime::{RuntimeConfig, RuntimeResult, RuntimeTracer};
+use macho_runtime::{RuntimeConfig, RuntimeResult, RuntimeTracer, ShimSet};
 
 /// Named subphase timing metric, stored in microseconds for stable JSON export.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -52,7 +52,7 @@ impl PhaseBreakdown {
 }
 
 /// Timing breakdown for each loader pipeline phase.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PhaseTiming {
     /// Total wall-clock time from start to end.
     pub total: Duration,
@@ -79,14 +79,6 @@ pub struct PhaseTiming {
 }
 
 impl PhaseTiming {
-    /// Returns the overhead ratio: total loader time / native baseline.
-    pub fn overhead_ratio(&self, native_duration: Duration) -> f64 {
-        if native_duration.is_zero() {
-            return f64::INFINITY;
-        }
-        self.total.as_secs_f64() / native_duration.as_secs_f64()
-    }
-
     /// Returns a sorted list of (phase_name, duration) from slowest to fastest.
     pub fn phases_sorted(&self) -> Vec<(&'static str, Duration)> {
         let mut phases = vec![
@@ -149,6 +141,14 @@ fn reset_runtime_state() {
 
 /// Run a binary through the typestate loader pipeline, timing each phase.
 pub fn timed_load_and_run(binary_path: &Path) -> Result<(RuntimeResult, PhaseTiming), String> {
+    timed_load_and_run_with_shims(binary_path, &ShimSet::default())
+}
+
+/// Select only the shim categories appropriate for this fixture.
+pub fn timed_load_and_run_with_shims(
+    binary_path: &Path,
+    shims: &ShimSet,
+) -> Result<(RuntimeResult, PhaseTiming), String> {
     let _lock = RUNTIME_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -156,6 +156,7 @@ pub fn timed_load_and_run(binary_path: &Path) -> Result<(RuntimeResult, PhaseTim
 
     let overall_start = Instant::now();
     let mut config = RuntimeConfig::permissive(binary_path);
+    config.shim_set = shims.clone();
     config.tracer = Some(RuntimeTracer::new());
 
     // Phase 1: Parse

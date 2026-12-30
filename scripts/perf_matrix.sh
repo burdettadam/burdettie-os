@@ -7,9 +7,7 @@
 #   ./scripts/perf_matrix.sh --filter cache   # benchmark only tools matching "cache"
 #   ./scripts/perf_matrix.sh --iterations 10  # more iterations for stable results
 #
-# Prerequisites:
-#   - corpus/build_corpus.sh has been run (corpus/<tool>/app binaries exist)
-#   - release build recommended for accurate timings
+#   ./scripts/perf_matrix.sh --fixture path/to/c-app --c-only   # one trusted C fixture
 
 set -euo pipefail
 
@@ -18,38 +16,32 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 cd "$ROOT_DIR"
 
-# Check corpus exists
-CORPUS_COUNT=$(find corpus -name app -type f 2>/dev/null | wc -l | tr -d ' ')
-if [ "$CORPUS_COUNT" -eq 0 ]; then
-    echo "No corpus binaries found. Building corpus..."
-    bash corpus/build_corpus.sh
-    CORPUS_COUNT=$(find corpus -name app -type f 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$CORPUS_COUNT" -eq 0 ]; then
-        echo "ERROR: corpus/build_corpus.sh did not produce binaries."
-        exit 1
-    fi
+json=false
+needs_corpus=true
+for arg in "$@"; do
+    case "$arg" in
+        --json) json=true ;;
+        --fixture|--fixture=*) needs_corpus=false ;;
+    esac
+done
+if [[ "$needs_corpus" == true ]] && ! compgen -G 'corpus/*/app' >/dev/null; then
+    echo "Building corpus..." >&2
+    bash corpus/build_corpus.sh >&2
 fi
 
-echo "Found $CORPUS_COUNT corpus tools."
-echo "Building perf-bench (release)..."
-
-cargo build -p perf-bench --release 2>&1 | tail -3
-
-echo ""
-echo "Running performance matrix..."
-echo "════════════════════════════════════════════════════════════════"
-
-# Pass all CLI args through
-cargo run -p perf-bench --release -- "$@"
-
-EXIT=$?
-
-# Save results if JSON mode was used
-if [[ "$*" == *"--json"* ]]; then
-    OUTPUT_FILE="$ROOT_DIR/target/perf-matrix-$(date +%Y%m%d-%H%M%S).json"
-    cargo run -p perf-bench --release -- "$@" > "$OUTPUT_FILE" 2>/dev/null
-    echo ""
-    echo "JSON results saved to: $OUTPUT_FILE"
+run=(cargo run --locked --release -p perf-bench -- "$@")
+if [[ "$json" == false ]]; then
+    exec "${run[@]}"
 fi
 
-exit $EXIT
+# Keep stdout available for a single clean JSON document, even if a guest prints.
+target_dir=${CARGO_TARGET_DIR:-target}
+mkdir -p "$target_dir"
+tmp=$(mktemp "$target_dir/.perf-matrix.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+"${run[@]}" --json-output "$tmp" >&2
+test -s "$tmp"
+report="$target_dir/perf-matrix-$(date +%Y%m%d-%H%M%S)-${tmp##*.}.json"
+mv "$tmp" "$report"
+cat "$report"
+echo "JSON results saved to $report" >&2

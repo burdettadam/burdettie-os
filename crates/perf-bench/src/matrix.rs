@@ -7,7 +7,10 @@ use crate::timing::{PhaseBreakdown, PhaseTiming};
 /// Result of benchmarking a single corpus tool.
 pub struct ToolBenchmark {
     pub name: String,
-    pub native_duration: Duration,
+    pub native_duration: Option<Duration>,
+    pub native_trials: usize,
+    pub loader_trials: usize,
+    pub c_only: bool,
     pub loader_timing: PhaseTiming,
     pub exit_code: i32,
     pub passed: bool,
@@ -19,9 +22,6 @@ pub struct ToolBenchmark {
 pub struct MatrixSummary {
     pub total_tools: usize,
     pub tools_passing: usize,
-    pub avg_overhead: f64,
-    pub max_overhead: (String, f64),
-    pub min_overhead: (String, f64),
     pub global_bottleneck: String,
     pub phase_avg_pct: Vec<(&'static str, f64)>,
     pub avg_map_images_subphases: Vec<(String, f64)>,
@@ -29,13 +29,38 @@ pub struct MatrixSummary {
 }
 
 impl ToolBenchmark {
-    pub fn overhead_ratio(&self) -> f64 {
-        self.loader_timing.overhead_ratio(self.native_duration)
+    pub fn overhead_ratio(&self) -> Option<f64> {
+        let native = self.native_duration?;
+        (self.passed
+            && self.exit_code == 0
+            && self.loader_trials > 0
+            && self.native_trials == self.loader_trials
+            && !native.is_zero())
+        .then(|| self.loader_timing.total.div_duration_f64(native))
+    }
+
+    pub fn native_label(&self) -> String {
+        self.native_duration
+            .map_or_else(|| "n/a".into(), fmt_duration)
+    }
+
+    pub fn ratio_label(&self) -> String {
+        self.overhead_ratio()
+            .map_or_else(|| "n/a".into(), |r| format!("{r:.1}x"))
     }
 }
 
+fn ranking(rows: &[ToolBenchmark]) -> Vec<(&str, f64)> {
+    let mut ranked: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Some((row.name.as_str(), row.overhead_ratio()?)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked
+}
+
 /// Format a Duration for compact display (e.g., "1.23ms", "456µs", "2.10s").
-fn fmt_duration(d: Duration) -> String {
+pub fn fmt_duration(d: Duration) -> String {
     let us = d.as_micros();
     if us < 1_000 {
         format!("{us}µs")
@@ -64,7 +89,7 @@ pub fn print_matrix(benchmarks: &[ToolBenchmark]) {
     println!();
     println!("╔══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗");
     println!("║                                    P E R F O R M A N C E   M A T R I X                                                        ║");
-    println!("║                              darwin-loader vs Apple Native Stack                                                                ║");
+    println!("║                              In-process loader / direct launch                                                                  ║");
     println!("╠══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╣");
     println!();
 
@@ -75,17 +100,10 @@ pub fn print_matrix(benchmarks: &[ToolBenchmark]) {
 
     for b in benchmarks {
         let t = &b.loader_timing;
-        let ratio = b.overhead_ratio();
-        let ratio_str = if ratio.is_infinite() {
-            "  ∞x".to_string()
-        } else {
-            format!("{ratio:>5.1}x")
-        };
-
         println!(
             "│ {:<20} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │ {:>8} │{:>6} │",
-            &b.name[..b.name.len().min(20)],
-            fmt_duration(b.native_duration),
+            b.name.chars().take(20).collect::<String>(),
+            b.native_label(),
             fmt_duration(t.parse),
             fmt_duration(t.security),
             fmt_duration(t.map_images),
@@ -95,54 +113,37 @@ pub fn print_matrix(benchmarks: &[ToolBenchmark]) {
             fmt_duration(t.initialize),
             fmt_duration(t.execution),
             fmt_duration(t.total),
-            ratio_str,
+            b.ratio_label(),
         );
     }
 
     println!("└──────────────────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴────────┘");
 
-    // ── Overhead Ranking ────────────────────────────────────────────
-    println!();
-    println!("┌─────────────────────────────────────────────────────────────────────────────┐");
-    println!("│ OVERHEAD RANKING (worst → best)                                             │");
-    println!("├──────────────────────┬─────────┬────────────────────────────────────────────┤");
-    println!("│ Tool                 │Overhead │ Distribution                               │");
-    println!("├──────────────────────┼─────────┼────────────────────────────────────────────┤");
+    let ranked = ranking(benchmarks);
+    if let Some(&(_, max_ratio)) = ranked.first() {
+        // ── Overhead Ranking ────────────────────────────────────────────
+        println!();
+        println!("┌─────────────────────────────────────────────────────────────────────────────┐");
+        println!("│ OVERHEAD RANKING (worst → best)                                             │");
+        println!("├──────────────────────┬─────────┬────────────────────────────────────────────┤");
+        println!("│ Tool                 │Overhead │ Distribution                               │");
+        println!("├──────────────────────┼─────────┼────────────────────────────────────────────┤");
 
-    let mut sorted: Vec<&ToolBenchmark> = benchmarks.iter().collect();
-    sorted.sort_by(|a, b| {
-        b.overhead_ratio()
-            .partial_cmp(&a.overhead_ratio())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let max_ratio: f64 = sorted
-        .first()
-        .map(|b| b.overhead_ratio())
-        .unwrap_or(1.0)
-        .min(1000.0); // cap for display
-
-    for b in &sorted {
-        let ratio = b.overhead_ratio();
-        let ratio_str = if ratio.is_infinite() {
-            "    ∞x".to_string()
-        } else {
-            format!("{ratio:>5.1}x")
-        };
-        let bar_pct = if max_ratio > 0.0 {
-            (ratio.min(1000.0) / max_ratio) * 100.0
-        } else {
-            0.0
-        };
-        println!(
-            "│ {:<20} │ {:>6}  │ {:>40} │",
-            &b.name[..b.name.len().min(20)],
-            ratio_str,
-            bar_chart(bar_pct, 40),
-        );
+        for &(name, ratio) in &ranked {
+            let bar_pct = if max_ratio > 0.0 {
+                ratio / max_ratio * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "│ {:<20} │ {:>5.1}x  │ {:>40} │",
+                name.chars().take(20).collect::<String>(),
+                ratio,
+                bar_chart(bar_pct, 40)
+            );
+        }
+        println!("└──────────────────────┴─────────┴────────────────────────────────────────────┘");
     }
-
-    println!("└──────────────────────┴─────────┴────────────────────────────────────────────┘");
 
     // ── Bottleneck Analysis ─────────────────────────────────────────
     print_bottleneck_analysis(benchmarks);
@@ -157,18 +158,17 @@ pub fn print_matrix(benchmarks: &[ToolBenchmark]) {
         "│ Tools benchmarked:  {:>4}/{:<4}  passing                          │",
         summary.tools_passing, summary.total_tools
     );
-    println!(
-        "│ Average overhead:   {:>8.1}x                                     │",
-        summary.avg_overhead
-    );
-    println!(
-        "│ Worst overhead:     {:>8.1}x  ({:<20})              │",
-        summary.max_overhead.1, summary.max_overhead.0
-    );
-    println!(
-        "│ Best overhead:      {:>8.1}x  ({:<20})              │",
-        summary.min_overhead.1, summary.min_overhead.0
-    );
+    if let (Some((worst, max)), Some((best, min))) = (ranked.first(), ranked.last()) {
+        let avg = ranked.iter().map(|(_, r)| r).sum::<f64>() / ranked.len() as f64;
+        println!(
+            "│ Average overhead:   {avg:>8.1}x ({:>4} valid comparisons)            │",
+            ranked.len()
+        );
+        println!("│ Worst overhead:     {max:>8.1}x  ({worst:<20})              │");
+        println!("│ Best overhead:      {min:>8.1}x  ({best:<20})              │");
+    } else {
+        println!("│ Overhead unavailable (no successful native baseline)             │");
+    }
     println!("│ Global bottleneck:  {:<42} │", summary.global_bottleneck);
     println!("├──────────────────────────────────────────────────────────────────┤");
     println!("│ Average Time Distribution by Phase:                             │");
@@ -217,7 +217,7 @@ fn print_bottleneck_analysis(benchmarks: &[ToolBenchmark]) {
         };
         println!(
             "│ {:<20} │ {:<13} │ {:>5.1}% {}│",
-            &b.name[..b.name.len().min(20)],
+            b.name.chars().take(20).collect::<String>(),
             phase,
             pct,
             bar_chart(pct, 18),
@@ -230,40 +230,6 @@ fn print_bottleneck_analysis(benchmarks: &[ToolBenchmark]) {
 fn compute_summary(benchmarks: &[ToolBenchmark]) -> MatrixSummary {
     let total_tools = benchmarks.len();
     let tools_passing = benchmarks.iter().filter(|b| b.passed).count();
-
-    let ratios: Vec<f64> = benchmarks
-        .iter()
-        .map(ToolBenchmark::overhead_ratio)
-        .filter(|r| r.is_finite())
-        .collect();
-
-    let avg_overhead = if ratios.is_empty() {
-        f64::NAN
-    } else {
-        ratios.iter().sum::<f64>() / ratios.len() as f64
-    };
-
-    let max_overhead = benchmarks
-        .iter()
-        .filter(|b| b.overhead_ratio().is_finite())
-        .max_by(|a, b| {
-            a.overhead_ratio()
-                .partial_cmp(&b.overhead_ratio())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|b| (b.name.clone(), b.overhead_ratio()))
-        .unwrap_or_else(|| ("none".to_string(), 0.0));
-
-    let min_overhead = benchmarks
-        .iter()
-        .filter(|b| b.overhead_ratio().is_finite())
-        .min_by(|a, b| {
-            a.overhead_ratio()
-                .partial_cmp(&b.overhead_ratio())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|b| (b.name.clone(), b.overhead_ratio()))
-        .unwrap_or_else(|| ("none".to_string(), 0.0));
 
     // Aggregate phase percentages across all tools
     let phase_names = [
@@ -316,9 +282,6 @@ fn compute_summary(benchmarks: &[ToolBenchmark]) -> MatrixSummary {
     MatrixSummary {
         total_tools,
         tools_passing,
-        avg_overhead,
-        max_overhead,
-        min_overhead,
         global_bottleneck,
         phase_avg_pct,
         avg_map_images_subphases,
@@ -356,13 +319,17 @@ fn average_breakdown_subphases<'a>(
 }
 
 /// Export benchmarks as JSON for external tooling / CI integration.
-pub fn export_json(benchmarks: &[ToolBenchmark]) -> String {
+pub fn export_json(benchmarks: &[ToolBenchmark]) -> serde_json::Result<String> {
     #[derive(serde::Serialize)]
     struct JsonBenchmark {
         name: String,
-        native_ms: f64,
+        native_ms: Option<f64>,
+        native_trials: usize,
+        loader_trials: usize,
+        c_only: bool,
+        exit_code: i32,
         loader_total_ms: f64,
-        overhead_ratio: f64,
+        overhead_ratio: Option<f64>,
         passed: bool,
         images_loaded: usize,
         shims_installed: usize,
@@ -375,7 +342,11 @@ pub fn export_json(benchmarks: &[ToolBenchmark]) -> String {
             let t = &b.loader_timing;
             JsonBenchmark {
                 name: b.name.clone(),
-                native_ms: b.native_duration.as_secs_f64() * 1000.0,
+                native_ms: b.native_duration.map(|d| d.as_secs_f64() * 1000.0),
+                native_trials: b.native_trials,
+                loader_trials: b.loader_trials,
+                c_only: b.c_only,
+                exit_code: b.exit_code,
                 loader_total_ms: t.total.as_secs_f64() * 1000.0,
                 overhead_ratio: b.overhead_ratio(),
                 passed: b.passed,
@@ -415,5 +386,56 @@ pub fn export_json(benchmarks: &[ToolBenchmark]) -> String {
         })
         .collect();
 
-    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string_pretty(&entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_pairs_contribute_to_rankings() -> serde_json::Result<()> {
+        let row = |name: &str, native_duration: Option<Duration>| ToolBenchmark {
+            name: name.into(),
+            native_duration,
+            native_trials: if native_duration.is_some() { 3 } else { 0 },
+            loader_trials: 3,
+            c_only: false,
+            loader_timing: PhaseTiming {
+                total: Duration::from_millis(2),
+                ..PhaseTiming::default()
+            },
+            passed: true,
+            exit_code: 0,
+            images_loaded: 1,
+            shims_installed: 20,
+        };
+        let one = Some(Duration::from_millis(1));
+        let rows = [
+            row("missing", None),
+            row("valid", one),
+            row("zero", Some(Duration::ZERO)),
+            ToolBenchmark {
+                native_trials: 2,
+                ..row("partial", one)
+            },
+            ToolBenchmark {
+                exit_code: 1,
+                passed: false,
+                ..row("failed", one)
+            },
+        ];
+        assert_eq!(ranking(&rows), vec![("valid", 2.0)]);
+        assert_eq!(rows[0].ratio_label(), "n/a");
+        assert_eq!(rows[0].native_label(), "n/a");
+        let json: serde_json::Value = serde_json::from_str(&export_json(&rows)?)?;
+        assert!(json[0]["native_ms"].is_null());
+        assert_eq!(json[0]["loader_total_ms"], 2.0);
+        assert_eq!(json[0]["native_trials"], 0);
+        assert_eq!(json[1]["overhead_ratio"], 2.0);
+        for i in [0, 2, 3, 4] {
+            assert!(json[i]["overhead_ratio"].is_null());
+        }
+        Ok(())
+    }
 }
