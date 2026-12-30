@@ -32,6 +32,16 @@ The command only builds and inspects files. In `crates/burdettie-macho-ffi/targe
 
 For a 16 KiB guest, check the LOAD alignment of the runtime linker and its libraries as well as the probe. Use matching files from one runtime package. See the [guest results and negative control](../../docs/research/2026-12-29-macho-reader.md#android-boundary).
 
+To stage the fixture-free Rust tests alongside both C probes, install Python 3 and run the optional mode from the same directory. It also uses locked, offline Cargo builds.
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk-r29 scripts/qualify_macho_android.sh --rust-tests
+```
+
+Each target gets a directory under `crates/burdettie-macho-ffi/target/android-probes/` named `x86_64-linux-android` or `aarch64-linux-android`. The script inspects the actual executables selected by Cargo and leaves them on the build host. It does not copy files to a device or start a guest.
+
+On a matching API 35 or newer test system, preserve executable permissions and run `sh ./run.sh` inside the staged directory. The [runner](../../scripts/run_macho_android_tests.sh) runs the static control, dynamic ABI harness, reader, mapping, chained fixup and relocation tests, then selects the fixture-free resolver case by exact name. A missing resolver case or failed test returns a nonzero status. The [local results](../../docs/research/2026-12-29-macho-reader.md#platform-coverage) cover minimal Linux guests with Android runtime libraries. Device, app sandbox and packaging checks remain separate.
+
 ## Boundary
 
 Use [the header](include/burdettie_macho.h) from the same checkout as the library. Each entry point accepts borrowed buffers for one call. The caller guarantees valid storage, length, alignment, initialization of inputs, stable input bytes and non-overlap with writable outputs. The ABI checks sizes, counts, nulls, alignment and arithmetic. It cannot validate arbitrary foreign pointers. Discard output after any error.

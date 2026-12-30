@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build only. Run each probe separately on its intended kernel and user space.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --rust-tests ]]; then
+    echo "Usage: $0 [--rust-tests]" >&2
+    exit 2
+fi
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the extracted Linux NDK}"
 bin=$(cd "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" && pwd)
 cd "$(dirname "$0")/.."
@@ -9,7 +13,7 @@ out="$ffi/target/android-probes"
 mkdir -p "$out"
 
 check_elf() {
-    local file=$1 kind=$2 align loads symbols name headers needed
+    local file=$1 kind=$2 align loads headers needed
     headers=$("$bin/llvm-readelf" -lW "$file")
     loads=$(awk '$1 == "LOAD" { print $NF }' <<< "$headers")
     needed=$("$bin/llvm-readelf" -dW "$file" | awk '/\(NEEDED\)/ { print $NF }')
@@ -30,6 +34,10 @@ check_elf() {
             return 1
         fi
     done
+}
+
+check_c_symbols() {
+    local file=$1 symbols name
     # Catch an optimized-out assertion harness, even when linking succeeds.
     symbols=$("$bin/llvm-readelf" -Ws "$file" | awk '$4 == "FUNC" && $7 != "UND" { print $8 }')
     for name in is_fat candidates inspect layout protections; do
@@ -39,6 +47,44 @@ check_elf() {
         }
     done
 }
+
+# Use Cargo's build messages to select this invocation's executables. Old
+# artifacts from another compiler or feature set can share the target directory.
+stage_rust_tests() (
+    local target=$1 cc=$2 dir="$out/$1" key=${1//-/_}
+    local tests=(loader mapping metadata shared_reader chained relocations bind_tests)
+    local args=(--offline --locked --no-run --target "$target" --message-format=json-render-diagnostics)
+    export "CARGO_TARGET_${key^^}_LINKER=$cc"
+    export "CARGO_TARGET_${key^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+    export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+    mkdir -p "$dir"
+    {
+        cargo test "${args[@]}" -p burdettie-macho-core -p macho-parse -p macho-resolve \
+            "${tests[@]/#/--test=}" || exit 1
+        cargo test "${args[@]}" -p macho-map --lib
+    } | python3 -c '
+import json, pathlib, shutil, sys
+dest = pathlib.Path(sys.argv[1])
+remaining = set(sys.argv[2:])
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["reason"] != "compiler-artifact" or not message.get("executable"):
+        continue
+    name = message["target"]["name"]
+    if name in remaining and message["profile"]["test"]:
+        shutil.copy(message["executable"], dest / name)
+        remaining.remove(name)
+if remaining:
+    sys.exit(f"Missing Android tests: {sorted(remaining)}")
+' "$dir" "${tests[@]}" macho_map
+    local name
+    for name in "${tests[@]}" macho_map; do
+        check_elf "$dir/$name" dynamic
+    done
+    cp "$out/abi-$target" "$dir/abi"
+    cp "$out/static-$target" "$dir/static"
+    cp scripts/run_macho_android_tests.sh "$dir/run.sh"
+)
 
 for target in x86_64-linux-android aarch64-linux-android; do
     cargo check --offline --locked --target "$target" -p macho-parse -p macho-map -p macho-resolve
@@ -53,6 +99,11 @@ for target in x86_64-linux-android aarch64-linux-android; do
     "$cc" "${args[@]}" -static -o "$out/static-$target"
     check_elf "$out/abi-$target" dynamic
     check_elf "$out/static-$target" static
+    check_c_symbols "$out/abi-$target"
+    check_c_symbols "$out/static-$target"
+    if [[ ${1:-} == --rust-tests ]]; then
+        stage_rust_tests "$target" "$cc"
+    fi
     echo "$target Bionic probes linked and inspected (execution pending)"
 done
 echo "Probes in $out"
