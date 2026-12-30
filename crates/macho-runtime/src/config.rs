@@ -25,7 +25,7 @@ fn default_platform() -> impl PlatformProvider {
 }
 
 /// Controls which shim categories are installed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShimSet {
     /// Install process identity shims (getprogname, _NSGetExecutablePath, etc.)
     pub process: bool,

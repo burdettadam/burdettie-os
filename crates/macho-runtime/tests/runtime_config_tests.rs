@@ -36,6 +36,28 @@ fn shim_set_defaults_all_enabled() {
     assert!(shim_set.objc);
 }
 
+#[cfg(unix)]
+#[test]
+fn changing_darwin_stubs_does_not_reuse_the_previous_shim_table() {
+    use libsystem_shims::ShimConfig;
+    use macho_runtime::RuntimeContext;
+
+    // Use different keys for each order so the second case also starts cold.
+    for first in [false, true] {
+        for enabled in [first, !first, first] {
+            let set = ShimSet {
+                darwin_stubs: enabled,
+                dispatch: first,
+                foundation: false,
+                cg: false,
+                ..ShimSet::default()
+            };
+            let ctx = RuntimeContext::new(&ShimConfig::default(), &set);
+            assert_eq!(ctx.shim_table.resolve("_asl_open").is_some(), enabled);
+        }
+    }
+}
+
 // ── Runtime context tests ────────────────────────────────────────────
 
 #[test]
