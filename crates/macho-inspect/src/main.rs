@@ -380,10 +380,13 @@ fn main() {
                     sr.entries.len()
                 );
                 for (i, rel) in sr.entries.iter().enumerate() {
+                    let target = match rel.scattered_value {
+                        Some(value) => format!("scattered={value:#x}"),
+                        None => format!("sym={}", rel.symbol_index),
+                    };
                     println!(
-                        "    [{i:3}] addr={:#x} sym={} {:?} len={} {}{}",
+                        "    [{i:3}] addr={:#x} {target} {:?} len={} {}{}",
                         rel.address,
-                        rel.symbol_index,
                         rel.reloc_type,
                         rel.length,
                         if rel.extern_sym { "extern" } else { "local" },

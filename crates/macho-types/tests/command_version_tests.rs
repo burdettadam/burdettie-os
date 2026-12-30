@@ -227,105 +227,24 @@ fn decode_source_version_large_a() {
     assert_eq!(decode_source_version(v), "1000.0.0.0.0");
 }
 
-// ── RelocationType arm64 codes ──────────────────────────────────
+// ── Relocation report encoding ──────────────────────────────────
 
 mod relocation_tests {
     use macho_types::relocation::RelocationType;
-
-    #[test]
-    fn reloc_type_vanilla() {
-        assert_eq!(RelocationType::from(0), RelocationType::Vanilla);
-    }
-
-    #[test]
-    fn reloc_type_pair() {
-        assert_eq!(RelocationType::from(1), RelocationType::Pair);
-    }
-
-    #[test]
-    fn reloc_type_sector_diff() {
-        assert_eq!(RelocationType::from(2), RelocationType::SectorDiff);
-    }
-
-    #[test]
-    fn reloc_type_local_sector_diff() {
-        assert_eq!(RelocationType::from(3), RelocationType::LocalSectorDiff);
-    }
-
-    #[test]
-    fn reloc_type_pb_lazy_ptr() {
-        assert_eq!(RelocationType::from(4), RelocationType::PbLazyPtr);
-    }
-
-    #[test]
-    fn reloc_type_branch24() {
-        assert_eq!(RelocationType::from(5), RelocationType::Branch24);
-    }
-
-    #[test]
-    fn reloc_type_arm64_branch26() {
-        assert_eq!(RelocationType::from(6), RelocationType::Arm64Branch26);
-    }
-
-    #[test]
-    fn reloc_type_arm64_page21() {
-        assert_eq!(RelocationType::from(7), RelocationType::Arm64Page21);
-    }
-
-    #[test]
-    fn reloc_type_arm64_pageoff12() {
-        assert_eq!(RelocationType::from(8), RelocationType::Arm64Pageoff12);
-    }
-
-    #[test]
-    fn reloc_type_arm64_got_load_page21() {
-        assert_eq!(RelocationType::from(9), RelocationType::Arm64GotLoadPage21);
-    }
-
-    #[test]
-    fn reloc_type_arm64_got_load_pageoff12() {
-        assert_eq!(
-            RelocationType::from(10),
-            RelocationType::Arm64GotLoadPageoff12
-        );
-    }
-
-    #[test]
-    fn reloc_type_arm64_subtractor() {
-        assert_eq!(RelocationType::from(11), RelocationType::Arm64Subtractor);
-    }
-
-    #[test]
-    fn reloc_type_arm64_addend() {
-        assert_eq!(RelocationType::from(12), RelocationType::Arm64Addend);
-    }
-
-    #[test]
-    fn reloc_type_arm64_pointer() {
-        assert_eq!(RelocationType::from(13), RelocationType::Arm64Pointer);
-    }
-
-    #[test]
-    fn reloc_type_unknown_14() {
-        assert_eq!(RelocationType::from(14), RelocationType::Unknown(14));
-    }
-
-    #[test]
-    fn reloc_type_unknown_255() {
-        assert_eq!(RelocationType::from(255), RelocationType::Unknown(255));
-    }
 
     #[test]
     fn relocation_serializes_roundtrip() {
         let r = macho_types::Relocation {
             address: 0x100,
             symbol_index: 5,
+            scattered_value: None,
             pc_relative: true,
             length: 2,
             extern_sym: true,
             reloc_type: RelocationType::Arm64Branch26,
         };
         let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("scattered_value"));
         let restored: macho_types::Relocation = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.address, 0x100);
         assert_eq!(restored.symbol_index, 5);

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 cargo test --locked --offline -p burdettie-macho-core
 cargo test --locked --offline -p macho-map --lib
-cargo test --locked --offline -p macho-parse --test shared_reader --test chained
+cargo test --locked --offline -p macho-parse --test shared_reader --test chained --test relocations
 cargo test --locked --offline -p macho-resolve --test bind_tests chained_imports
 cargo test --locked --offline -p macho-exec --test checked_mapping
 cargo test --locked --offline -p macho-exec --lib tlv_thunk_preserves
