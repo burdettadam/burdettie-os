@@ -16,6 +16,8 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude tests/abi.c \
 cargo clippy --all-targets --locked --offline -- -D warnings
 ```
 
+From the repository root, `scripts/qualify_macho_reader.sh` runs the focused Rust checks and links a new C probe on every invocation. It uses Python 3 to read the exact archive path reported by Cargo. Cargo can reuse the standalone crate's ignored `target` directory. Set `CARGO_TARGET_DIR` to a fresh absolute path to check a clean build of both workspaces.
+
 The C test uses synthetic records with an unaligned FAT64 prefix, a slice above 4 GiB, a big-endian PowerPC image, malformed commands, a caller-owned offset array, copy and direct layouts, and shared permissions. The harness keeps assertions active even with NDEBUG. It checks the mapped segment budget, the 32-bit address ceiling and output sentinels. Run this test against the actual release archive. Rust's unit-test harness links the standard library and cannot exercise the archive's startup constraints.
 
 ## Android cross-check on Linux
