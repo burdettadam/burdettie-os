@@ -220,7 +220,7 @@ cargo test --locked --offline --release -p cf-lite --lib nsvalue::tests -- --tes
 
 The Objective-C library reported 220 passes and one existing ignored abort test. All 17 selected NSValue tests passed. The tests rely on process-global state, so run them serially. The affected crates passed Linux Clippy with the repository lint flags. The x86-64 fixture runs leave native ARM64 and translated Objective-C behavior open.
 
-A separate follow-up concerns relocatable object reports. `llvm-objdump-19 -r` on an ARM64 object referencing an external global identified GOT_LOAD_PAGE21 and GOT_LOAD_PAGEOFF12. The current CPU-independent type conversion labels those entries Branch24 and Arm64Branch26. The chained comparisons above apply to linked images. A separate change should use the target architecture and byte order to decode object-file relocations and check both against LLVM before changing those report labels.
+The earlier ARM64 object report mislabeled both GOT relocations. The [object-file follow-up](#object-file-relocations) below records the corrected decoder and independent comparison.
 
 #### Cost of preflight and replay
 
@@ -234,6 +234,72 @@ Use the same x86-64 release driver and domain setting as above. For each pointer
 The dense workload exposes the cost of validating every pointer and replaying the upstream iterator. The dense median rose 38.0% on reuse, close to the 37.1% rise measured before the two callback fixes. The final median paired candidate/control ratio was 1.376 with a 95% bootstrap interval of 1.343–1.463 (2,000 resamples). For one pointer the paired ratio was 1.008 with an interval of 0.952–1.039. The initial implementation stored one record per pointer and requested 739,478 bytes on the dense warm launch. Keeping a cursor per affected segment avoids that growth. These totals count bytes requested through Rust's allocator during a separate instrumented run. They do not measure peak live memory. Both ARM64 array sizes also returned 42 under Burdettie's interpreter.
 
 First-launch measurements vary with scheduling. Keep the preflight guarantee and measure representative workloads before changing defaults. This synthetic experiment measures Burdettie, with no Darling launch in the timing path.
+
+### Reusing validated sites and reporting relocatable objects
+
+The control for this stage is [8f66cfa](https://github.com/burdettadam/burdettie-os/commit/8f66cfafff4b346ffe37a66d61b03dee544171a6). Work stays in Burdettie OS. The shared `no_std` archive, v1 C ABI, Darling pin and execution backends are unchanged.
+
+#### Replay lifetime
+
+[The runtime](../../crates/macho-runtime/src/parse_cache.rs) keeps a [fixup cache](../../crates/macho-exec/src/fixup/chained/mod.rs) with each parse, including the CPU selected for universal files. Every load still reads the source, checks the full-file digest and runs admission. The registry matches **both** original Arc allocations. Weak references retain the original allocation identities. Mismatched bytes or metadata always take the checked reader path.
+
+1. Stream the first use. The visited bit controls allocation only.
+2. On reuse, record the checked site descriptors and segment indices while applying the plan. Publish the complete result through `OnceLock` only after success.
+3. For the same immutable input, replay the unslid sites. Preflight all destination segments against the new mapping, read the import table, resolve every symbol and apply the current slide. Retain no mapped pointer, resolved address or guest state.
+
+The 256 KiB limit covers the two arrays per image. Empty and larger plans keep streaming. This caps the additional data per entry. The existing parse cache has no global eviction limit. The standalone executor API still streams unless the caller supplies a cache. A regression holds three mappings live, gives each a distinct resolver result and checks that changing either input prevents reuse. Separate tests cover changes to the unselected slice, a same-size file replacement and distinct native and interpreter CPUs.
+
+A Linux unit test checks that a failed preflight leaves the cache empty while recording and prevents all resolver calls on a later cache hit.
+
+#### Launch and memory measurements
+
+Repeat the x86-64 release driver above with the revision before full validation (5b7361e9), the checked streaming reader (8f66cfa) and this revision. For each scenario, randomize all three builds in each of three warmup rounds and 40 measured rounds on logical CPU 1. Take the median of launches 6 through 101 in each process. The new distinct-target input uses a volatile pointer array, with entry `i` pointing to `data[(i * 103) % 4096]`. It verifies all 4,096 addresses before returning 42.
+
+| Synthetic input | 5b7361e9, µs | 8f66cfa, µs | Replay, µs | Median paired replay / 8f66cfa (95% interval) |
+|---|---:|---:|---:|---:|
+| 1 pointer | 171.70 | 164.43 | 161.89 | 1.002 (0.954–1.060) |
+| 4,096 pointers, same target | 254.11 | 360.49 | 246.34 | 0.695 (0.661–0.718) |
+| 4,096 pointers, distinct targets | 234.10 | 332.25 | 226.00 | 0.688 (0.654–0.707) |
+
+Times are medians across processes. The last column takes a ratio within each round, then summarizes those ratios with 2,000 bootstrap resamples. For 4,096 pointers to one target, the paired ratio versus 5b7361e9 was 0.971 (0.944–1.011). The earlier 38% warm regression disappeared in these dense synthetic workloads. One pointer showed little change.
+
+An instrumented run with distinct targets requested 120 more bytes on first use. The second launch requested 571,964 bytes versus 408,116 with streaming, including 163,840 bytes of sites and one eight-byte segment index. Subsequent launches requested 407,732 bytes each. At 8,192 sites the plan exceeded the cap and both versions requested 441,156 bytes on reuse. These are cumulative Rust allocation requests per launch. They exclude allocator overhead and do not measure resident memory.
+
+First launch remains open. In the 40-round sample the distinct-target median rose from 8.13 to 9.80 ms. Repeat with just 8f66cfa and replay in randomized order, four warmup pairs and 140 measured pairs per CPU and workload. Each process performs one launch. The paired wall-time ratios were as follows.
+
+| 4,096 pointers | CPU 1 (95% interval) | CPU 6 (95% interval) |
+|---|---:|---:|
+| Same target | 0.978 (0.906–1.048) | 1.047 (1.010–1.092) |
+| Distinct targets | 1.035 (0.966–1.102) | 0.991 (0.939–1.063) |
+
+The large first-launch difference did not reproduce consistently. One repeat still measured a 4.7% slowdown. Measure representative applications and cold launches on native targets before changing any Darling defaults. No Darling process ran in the benchmark.
+
+#### Object-file relocations
+
+[The section reader](../../crates/macho-parse/src/relocations.rs) now uses the locked `object` crate's typed relocation slices, byte-order handling and regular and scattered record accessors. The target CPU selects the upstream constants. No extra package or feature is required. The original ARM64 GOT pair now reports `Arm64GotLoadPage21` and `Arm64GotLoadPageoff12`. PowerPC, i386, ARM, ARM64_32 and x86-64 have separate encodings. Unassigned codes preserve their raw value.
+
+Rust callers of the old CPU-blind conversion should use `macho_parse::relocations::relocation_type(cpu, code)`. New `Relocation` literals require `scattered_value`, normally `None`. Existing JSON without the field still reads, and ordinary rows omit it. A scattered entry carries its target in that field and sets `symbol_index` to zero. The CLI displays its target. The public enum gained variants, so exhaustive matches may need updates.
+
+For independent verification, compile a C translation unit referencing an external integer, an external function, a static volatile integer and pointers to both external symbols. Use Clang 21 at `-O1 -c` targeting arm64-apple-macos13, x86_64-apple-macos13, i386-apple-macos10.8, armv7-apple-ios9 and arm64_32-apple-watchos6. Include the original ARM64 reproducer. Compare `llvm-readobj-19 --relocations --expand-relocs` to `macho-inspect --json-full` in order, matching section, offset, CPU-specific kind, PC-relative flag, length, external flag and symbol index, section ordinal or scattered value. Confirm labels with `--relocs`. The control agreed on 6/45 entries. The new reader agreed on 45/45. The Linux suite replaces the previous silent compiler skips with synthetic records, including unaligned tables, truncation and big-endian PowerPC.
+
+#### Platform coverage
+
+These overlapping local checks use Rust 1.93.0 and locked dependencies. The system guests ran under QEMU with networking disabled. No runner or device service was used.
+
+| Check | Results |
+|---|---|
+| Fixture-free reader script | 48 Rust results plus the release C probe |
+| Seven parser and mapping packages | 543 reported passes including four host-dependent early returns |
+| Executor with generated universal inputs | 137 passed on x86-64 and 139 under ARM64 user-mode emulation |
+| Selected x86-64 runtime and CLI release suites | 111 and 6 passed |
+| Linked Mach-O reports | All 43 full reports unchanged, with 8,474 rebases and 233 binds matching LLVM. All 42 universal slices matched their thin images in each JSON mode. |
+| Shared reader, chained fixups and section relocations | 11 passed per target under ARM64, i686 and big-endian PowerPC GNU user-mode emulation |
+| GNU/Linux system guests | 144 passed on x86-64 with 4 KiB pages and 146 per ARM64 guest with 4, 16 and 64 KiB pages |
+| Android Bionic in minimal Linux guests | 36 Rust tests and two C probes per guest on x86-64 with 4 KiB pages and ARM64 with 4 and 16 KiB pages |
+
+The GNU system runs include the executor library and its mapping, entry, compact unwind, registry and loader suites plus the three parser targets. The synthetic-only checks require no Apple runtime. All generated object files and runtime libraries remained outside the commit.
+
+[The optional Android bundle](../../crates/burdettie-macho-ffi/README.md#android-cross-check-on-linux) uses NDK r29, API 35 and the runtime files in [Android boundary](#android-boundary). Each Rust test executable requests the Android linker and has at least 16 KiB LOAD alignment. Both C probes per target were byte-identical to the previous build. The staged x86-64 runner ran under dash. The ARM64 guests invoked the staged executables directly, including the exact resolver case. All three runs used Android's dynamic linker for the dynamic binaries. This leaves physical hardware, Android shell integration, package installation and app policy unverified.
 
 ### Decision
 
