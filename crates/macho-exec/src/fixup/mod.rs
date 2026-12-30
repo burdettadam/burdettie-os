@@ -11,9 +11,9 @@ use macho_resolve::BindingReport;
 
 use crate::{ExecError, MappedImage};
 
-pub use chained::apply_chained_fixups;
 pub use chained::unresolved_bind_trap_addr;
-pub(crate) use chained::{apply_chained_plan, note_unresolved_bind};
+pub use chained::{apply_chained_fixups, ChainedFixupCache};
+pub(crate) use chained::{apply_registered_chains, note_unresolved_bind};
 pub use resolver::{StubResolver, SymbolResolver};
 
 /// Apply rebase fixups: add slide to each rebase location.

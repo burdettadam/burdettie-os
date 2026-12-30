@@ -21,14 +21,14 @@ pub struct ChainedImport<'a> {
 }
 
 /// Pointer metadata passed through to the executor's existing ARM64e policy.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ChainedAuth {
     pub key: u8,
     pub diversity: u16,
     pub addr_diversity: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ChainedSite {
     pub fixup: ChainedFixup,
     pub auth: Option<ChainedAuth>,
@@ -41,6 +41,7 @@ pub struct ChainedPlan<'a> {
     imports: Vec<ChainedImport<'a>>,
     segments: Vec<SegmentChains<'a>>,
     base: u64,
+    site_count: usize,
     pub pointer_format: u16,
 }
 
@@ -53,6 +54,11 @@ struct SegmentChains<'a> {
 impl ChainedPlan<'_> {
     pub fn imports(&self) -> &[ChainedImport<'_>] {
         &self.imports
+    }
+
+    /// Exact number of validated slots, without replaying the chains.
+    pub fn site_count(&self) -> usize {
+        self.site_count
     }
 
     pub fn segment_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -237,6 +243,7 @@ fn decode<'a>(
         .find(|s| s.name != "__PAGEZERO" && s.fileoff == 0 && s.filesize != 0)
         .map_or(0, |s| s.vmaddr);
     let mut pointer_format = 0;
+    let mut site_count = 0usize;
     let mut segments = Vec::new();
     for row in chains.segments(LE).map_err(invalid)? {
         let row = row.map_err(invalid)?;
@@ -278,6 +285,9 @@ fn decode<'a>(
                 return Err(invalid("overlapping or out-of-page pointer"));
             }
             end = offset + 8;
+            site_count = site_count
+                .checked_add(1)
+                .ok_or_else(|| invalid("site count"))?;
             match pointer {
                 Fixup::Bind(bind) => {
                     bind_addend(&imports, bind.ordinal, bind.addend)?;
@@ -295,6 +305,7 @@ fn decode<'a>(
         imports,
         segments,
         base,
+        site_count,
         pointer_format,
     })
 }

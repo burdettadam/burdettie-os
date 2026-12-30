@@ -136,21 +136,23 @@ impl ImageRegistry {
         &mut self,
         system_resolver: &dyn SymbolResolver,
     ) -> Result<(), ExecError> {
+        self.apply_all_fixups_with_cache(system_resolver, None)
+    }
+
+    /// Reuse validated sites only for the exact image owned by the caller's cache.
+    pub fn apply_all_fixups_with_cache(
+        &mut self,
+        system_resolver: &dyn SymbolResolver,
+        cache: Option<&crate::ChainedFixupCache>,
+    ) -> Result<(), ExecError> {
         let composite = RegistryResolver {
             registry: self,
             fallback: system_resolver,
         };
         for loaded in &self.images {
-            if let Some(plan) =
-                macho_parse::fixups::read_chained_fixups(&loaded.parsed, &loaded.data)
-                    .map_err(ExecError::InvalidChainedFixups)?
+            if let Some((rebases, binds)) =
+                crate::fixup::apply_registered_chains(loaded, &composite, cache)?
             {
-                let (rebases, binds) = crate::fixup::apply_chained_plan(
-                    &loaded.image,
-                    &loaded.parsed,
-                    &plan,
-                    &composite,
-                )?;
                 log::debug!(
                     "chained fixups for {}: {rebases} rebases, {binds} binds",
                     loaded.install_name

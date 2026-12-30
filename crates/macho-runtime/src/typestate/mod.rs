@@ -88,8 +88,7 @@ struct LoaderInner {
     binary_path: PathBuf,
     config: RuntimeConfig,
     tracer: RuntimeTracer,
-    parsed: Arc<ParsedMachO>,
-    main_data: Arc<[u8]>,
+    main: crate::parse_cache::CachedBinary,
     // Populated after check_security
     security_report: Option<SecurityReport>,
     // Populated after map_images
@@ -107,7 +106,7 @@ struct LoaderInner {
 impl<S: sealed::Phase> Loader<S> {
     /// The parsed Mach-O binary.
     pub fn parsed(&self) -> &ParsedMachO {
-        self.inner.parsed.as_ref()
+        self.inner.main.parsed.as_ref()
     }
 
     /// Path to the original binary.

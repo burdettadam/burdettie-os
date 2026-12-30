@@ -87,7 +87,7 @@ pub struct BindEntry {
 
 /// A single chained pointer. `page_offset` is the byte offset within the segment.
 /// Targets are unslid virtual addresses. Bind addends include the import addend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum ChainedFixup {
     Rebase {
         segment_index: usize,

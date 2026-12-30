@@ -175,6 +175,69 @@ mod chained {
     }
 
     #[test]
+    fn reused_sites_follow_the_current_mapping_and_resolver_only() {
+        use macho_exec::{ChainedFixupCache, ImageRegistry};
+        use std::sync::Arc;
+
+        struct Address(u64);
+        impl SymbolResolver for Address {
+            fn resolve(&self, name: &str) -> Option<u64> {
+                (name == "_foo").then_some(self.0)
+            }
+        }
+
+        let bytes: Arc<[u8]> = image().into();
+        let parsed = Arc::new(parse(&bytes).unwrap());
+        let cache = ChainedFixupCache::new(&parsed, &bytes);
+        let mut live = Vec::new();
+        // Cold, recording and replay use three simultaneously live mappings.
+        for address in [0x2000, 0x3000, 0x4000] {
+            let mut registry = ImageRegistry::new(default_mapper(), default_unwind());
+            registry
+                .load_preparsed("app", parsed.clone(), bytes.clone())
+                .unwrap();
+            registry
+                .apply_all_fixups_with_cache(&Address(address), Some(&cache))
+                .unwrap();
+            let mapped = &registry.get("app").unwrap().image;
+            let base = BASE.wrapping_add_signed(mapped.slide);
+            assert_eq!(slots(mapped), [base + 0x1234, address - 4, base + 0x1020]);
+            live.push(registry);
+        }
+
+        // A different byte allocation with identical header and size cannot
+        // reuse the cached plan, even when given the original parse.
+        let mut other = image();
+        other[SLOTS + 16..CHAINS].copy_from_slice(&((1_u64 << 63) | 1).to_le_bytes());
+        let mut registry = ImageRegistry::new(default_mapper(), default_unwind());
+        registry
+            .load_preparsed("app", parsed, other.into())
+            .unwrap();
+        let before = slots(&registry.get("app").unwrap().image);
+        let resolver = Resolver::default();
+        assert!(matches!(
+            registry.apply_all_fixups_with_cache(&resolver, Some(&cache)),
+            Err(ExecError::InvalidChainedFixups(_))
+        ));
+        assert_eq!(resolver.0.get(), 0);
+        assert_eq!(slots(&registry.get("app").unwrap().image), before);
+
+        // Conversely the same bytes with different segment metadata must
+        // be preflighted again before any bind is resolved.
+        let mut altered = parse(&bytes).unwrap();
+        altered.segments[1].filesize = 16;
+        let mut registry = ImageRegistry::new(default_mapper(), default_unwind());
+        registry
+            .load_preparsed("app", Arc::new(altered), bytes)
+            .unwrap();
+        assert!(matches!(
+            registry.apply_all_fixups_with_cache(&resolver, Some(&cache)),
+            Err(ExecError::InvalidChainedFixups(_))
+        ));
+        assert_eq!(resolver.0.get(), 0);
+    }
+
+    #[test]
     fn missing_weak_import_stays_null_even_with_a_nonzero_addend() {
         for weak in [true, false] {
             let mut bytes = image();

@@ -29,7 +29,10 @@ mod unwind;
 
 pub use entry::{call_entry, call_entry_interpreted, call_entry_with_args, EntryArgs, EntryResult};
 pub use fixup::data_symbols::DataSymbolStore;
-pub use fixup::{apply_binds, apply_chained_fixups, apply_rebases, StubResolver, SymbolResolver};
+pub use fixup::{
+    apply_binds, apply_chained_fixups, apply_rebases, ChainedFixupCache, StubResolver,
+    SymbolResolver,
+};
 pub use initializer::call_constructors;
 pub use mapped::{MappedImage, MappedSegment};
 pub use registry::{normalize_install_name, ImageRegistry, LoadedImage, RegistryResolver};

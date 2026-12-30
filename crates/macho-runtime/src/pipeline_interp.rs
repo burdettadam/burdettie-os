@@ -114,7 +114,7 @@ pub(super) fn run_interpreted(
     let app_idx = registry.load_preparsed("__main__", main.parsed, main.data)?;
 
     // 7. Apply fixups
-    registry.apply_all_fixups(&composite)?;
+    registry.apply_all_fixups_with_cache(&composite, Some(&main.fixups))?;
 
     // The lifetime guard outlives +load/main and every cleanup subcall, and
     // discards registrations on all failure paths before images are unmapped.

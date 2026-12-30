@@ -19,6 +19,7 @@ use crate::platform_adapters::ProviderHasher;
 pub(crate) struct CachedBinary {
     pub(crate) data: Arc<[u8]>,
     pub(crate) parsed: Arc<ParsedMachO>,
+    pub(crate) fixups: Arc<macho_exec::ChainedFixupCache>,
     source_sha256: [u8; 32],
 }
 
@@ -75,9 +76,12 @@ pub(crate) fn load_main(
 
     // The mapper must see the same bytes against which offsets were decoded.
     let (parsed, selected) = macho_parse::parse_auto_with_slice(&source, cpu)?;
+    let data = Arc::from(selected);
+    let parsed = Arc::new(parsed);
     let image = CachedBinary {
-        data: Arc::from(selected),
-        parsed: Arc::new(parsed),
+        fixups: Arc::new(macho_exec::ChainedFixupCache::new(&parsed, &data)),
+        data,
+        parsed,
         source_sha256,
     };
     let mut guard = CACHE
@@ -159,6 +163,7 @@ mod tests {
         let (again, hit) = load(&path);
         assert!(hit);
         assert!(Arc::ptr_eq(&again.data, &first.data));
+        assert!(Arc::ptr_eq(&again.fixups, &first.fixups));
         assert!(Arc::ptr_eq(&again.parsed, &first.parsed));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
@@ -242,6 +247,7 @@ mod tests {
             assert!(!hit);
             assert_eq!(x86.parsed.header.cpu_type, CpuType::X86_64);
             assert_eq!(x86.data.as_ref(), intel);
+            assert!(!Arc::ptr_eq(&x86.fixups, &first.fixups));
             assert!(native().1);
         } else if cfg!(target_arch = "aarch64") {
             let (arm, hit) = native();
@@ -257,6 +263,7 @@ mod tests {
         assert!(!hit);
         assert_eq!(updated.data, first.data);
         assert!(!Arc::ptr_eq(&updated.parsed, &first.parsed));
+        assert!(!Arc::ptr_eq(&updated.fixups, &first.fixups));
         if cfg!(target_arch = "x86_64") {
             let (x86, hit) = native();
             assert!(!hit);

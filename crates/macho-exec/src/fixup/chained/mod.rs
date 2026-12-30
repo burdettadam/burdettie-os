@@ -1,13 +1,16 @@
 //! Apply a validated chain plan. Decoding stays in macho-parse.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
-use macho_parse::fixups::{read_chained_fixups, ChainedImport, ChainedPlan};
+use macho_parse::fixups::{
+    read_chained_fixups, read_chained_imports, ChainedImport, ChainedPlan, ChainedSite,
+};
 use macho_parse::{ChainedFixup, ParsedMachO};
 
 use super::resolver::SymbolResolver;
 use crate::ptrauth::{pac_sign_pointer, PacKey};
-use crate::{ExecError, MappedImage};
+use crate::{ExecError, LoadedImage, MappedImage};
 
 // ── Unresolved-bind trap ────────────────────────────────────────────
 //
@@ -57,22 +60,141 @@ pub fn apply_chained_fixups(
     binary_data: &[u8],
     resolver: &dyn SymbolResolver,
 ) -> Result<(usize, usize), ExecError> {
-    let plan = read_chained_fixups(parsed, binary_data)
-        .map_err(ExecError::InvalidChainedFixups)?
-        .ok_or(ExecError::NoEntryPoint)?;
-    apply_chained_plan(image, parsed, &plan, resolver)
+    apply_chains(image, parsed, binary_data, resolver, None)?.ok_or(ExecError::NoEntryPoint)
 }
 
-/// Preflight all destinations before resolving any imports or patching memory.
-/// Only callers that decoded this image with read_chained_fixups pass a plan.
-pub(crate) fn apply_chained_plan(
+/// Optional replay storage for one immutable parse and its selected thin bytes.
+/// Cache hits still resolve imports and validate the current mapping on every
+/// launch. No host address or resolver result survives the launch.
+pub struct ChainedFixupCache {
+    parsed: Weak<ParsedMachO>,
+    data: Weak<[u8]>,
+    visited: AtomicBool,
+    replay: OnceLock<Replay>,
+}
+
+struct Replay {
+    segments: Box<[usize]>,
+    sites: Box<[ChainedSite]>,
+}
+
+// Bound the per-image overhead. Larger plans keep the streaming path.
+const MAX_REPLAY_BYTES: usize = 256 * 1024;
+
+impl ChainedFixupCache {
+    pub fn new(parsed: &Arc<ParsedMachO>, data: &Arc<[u8]>) -> Self {
+        Self {
+            parsed: Arc::downgrade(parsed),
+            data: Arc::downgrade(data),
+            visited: AtomicBool::new(false),
+            replay: OnceLock::new(),
+        }
+    }
+
+    // Both weak references prevent allocation reuse even after the inputs drop.
+    fn matches(&self, loaded: &LoadedImage) -> bool {
+        std::ptr::eq(self.parsed.as_ptr(), Arc::as_ptr(&loaded.parsed))
+            && std::ptr::eq(self.data.as_ptr(), Arc::as_ptr(&loaded.data))
+    }
+
+    fn should_record(&self, plan: &ChainedPlan<'_>) -> bool {
+        // The bit is a performance hint only. OnceLock publishes the data.
+        if !self.visited.swap(true, Ordering::Relaxed) || plan.site_count() == 0 {
+            return false;
+        }
+        let segments = plan
+            .segment_indices()
+            .count()
+            .saturating_mul(size_of::<usize>());
+        plan.site_count() <= MAX_REPLAY_BYTES.saturating_sub(segments) / size_of::<ChainedSite>()
+    }
+}
+
+pub(crate) fn apply_registered_chains(
+    loaded: &LoadedImage,
+    resolver: &dyn SymbolResolver,
+    cache: Option<&ChainedFixupCache>,
+) -> Result<Option<(usize, usize)>, ExecError> {
+    apply_chains(
+        &loaded.image,
+        &loaded.parsed,
+        &loaded.data,
+        resolver,
+        cache.filter(|c| c.matches(loaded)),
+    )
+}
+
+fn apply_chains(
     image: &MappedImage,
     parsed: &ParsedMachO,
-    plan: &ChainedPlan<'_>,
+    data: &[u8],
+    resolver: &dyn SymbolResolver,
+    cache: Option<&ChainedFixupCache>,
+) -> Result<Option<(usize, usize)>, ExecError> {
+    if let Some(replay) = cache.and_then(|c| c.replay.get()) {
+        let imports = read_chained_imports(parsed, data)
+            .map_err(ExecError::InvalidChainedFixups)?
+            .ok_or(ExecError::NoEntryPoint)?;
+        return apply_sites(
+            image,
+            parsed,
+            replay.segments.iter().copied(),
+            replay.sites.iter().copied().map(Ok),
+            &imports,
+            resolver,
+        )
+        .map(Some);
+    }
+
+    let Some(plan) = read_chained_fixups(parsed, data).map_err(ExecError::InvalidChainedFixups)?
+    else {
+        return Ok(None);
+    };
+    let record = cache.filter(|c| c.should_record(&plan));
+    let counts = if let Some(cache) = record {
+        let mut sites = Vec::with_capacity(plan.site_count());
+        let counts = apply_sites(
+            image,
+            parsed,
+            plan.segment_indices(),
+            plan.sites().inspect(|entry| {
+                if let Ok(site) = entry {
+                    sites.push(*site);
+                }
+            }),
+            plan.imports(),
+            resolver,
+        )?;
+        let _ = cache.replay.set(Replay {
+            segments: plan.segment_indices().collect(),
+            sites: sites.into_boxed_slice(),
+        });
+        counts
+    } else {
+        apply_sites(
+            image,
+            parsed,
+            plan.segment_indices(),
+            plan.sites(),
+            plan.imports(),
+            resolver,
+        )?
+    };
+    Ok(Some(counts))
+}
+
+/// Preflight every destination against this launch's reservation before
+/// resolving any symbol or writing a slot, even when reusing validated sites.
+fn apply_sites(
+    image: &MappedImage,
+    parsed: &ParsedMachO,
+    indices: impl Iterator<Item = usize>,
+    mut sites: impl Iterator<Item = Result<ChainedSite, macho_parse::ParseError>>,
+    imports: &[ChainedImport<'_>],
     resolver: &dyn SymbolResolver,
 ) -> Result<(usize, usize), ExecError> {
     let mut bases = vec![None; parsed.segments.len()];
-    for index in plan.segment_indices() {
+    for index in indices {
         let base = image.file_backed_base(&parsed.segments[index]).ok_or(
             ExecError::FixupSegmentOutOfRange {
                 index,
@@ -85,7 +207,7 @@ pub(crate) fn apply_chained_plan(
     let mut rebases = 0;
     let mut binds = 0;
     // Let the iterator consume each segment in one inner loop.
-    plan.sites().try_for_each(|site| -> Result<(), ExecError> {
+    sites.try_for_each(|site| -> Result<(), ExecError> {
         let site = site.map_err(ExecError::InvalidChainedFixups)?;
         let (index, offset, mut value) = match site.fixup {
             ChainedFixup::Rebase {
@@ -107,7 +229,7 @@ pub(crate) fn apply_chained_plan(
                 addend,
             } => {
                 binds += 1;
-                let value = resolve_bind_addr(ordinal as usize, addend, plan.imports(), resolver)
+                let value = resolve_bind_addr(ordinal as usize, addend, imports, resolver)
                     .unwrap_or_else(|| {
                         note_unresolved_bind();
                         trap_addr()
@@ -176,5 +298,53 @@ fn resolve_bind_addr(
             symbol: import.name.to_string(),
         });
         None
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn failed_preflight_cannot_publish_or_bypass_replay() {
+    use std::cell::Cell;
+
+    struct Resolver(Cell<u32>);
+    impl SymbolResolver for Resolver {
+        fn resolve(&self, _: &str) -> Option<u64> {
+            self.0.set(self.0.get() + 1);
+            Some(0x2000)
+        }
+    }
+
+    let data: Arc<[u8]> = macho_fixtures::chained::image().into();
+    let parsed = Arc::new(macho_parse::parse(&data).unwrap());
+    let cache = ChainedFixupCache::new(&parsed, &data);
+    let mut image = MappedImage::map(
+        &macho_map::MappingPlan::from_parsed(&parsed),
+        &data,
+        Arc::new(platform_linux::LinuxMemoryMapper),
+        Arc::new(platform_core::unwind::NoopUnwindRegistry),
+    )
+    .unwrap();
+    let resolver = Resolver(Cell::new(0));
+    let apply = |image: &MappedImage| apply_chains(image, &parsed, &data, &resolver, Some(&cache));
+    let segment = image
+        .segments
+        .iter()
+        .position(|s| s.name == "__DATA")
+        .unwrap();
+    let full = image.segments[segment].filesize;
+    for calls in 1..=2 {
+        assert_eq!(apply(&image).unwrap(), Some((2, 1)));
+        let recorded = calls == 2;
+        assert_eq!(cache.replay.get().is_some(), recorded);
+
+        // Reject the smaller destination both while recording and on a hit.
+        image.segments[segment].filesize = full - 8;
+        assert!(matches!(
+            apply(&image),
+            Err(ExecError::FixupSegmentOutOfRange { .. })
+        ));
+        assert_eq!(resolver.0.get(), calls);
+        assert_eq!(cache.replay.get().is_some(), recorded);
+        image.segments[segment].filesize = full;
     }
 }

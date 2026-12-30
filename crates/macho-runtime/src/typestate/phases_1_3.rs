@@ -45,8 +45,7 @@ impl Loader<Parsed> {
                 binary_path: binary_path.to_path_buf(),
                 config,
                 tracer,
-                parsed: main.parsed,
-                main_data: main.data,
+                main,
                 security_report: None,
                 ctx: None,
                 host_symbols: None,
@@ -66,7 +65,7 @@ impl Loader<Parsed> {
     /// Evaluate the security policy against the parsed binary.
     pub fn check_security(mut self) -> Result<Loader<Checked>, RuntimeError> {
         self.inner.security_report = security::evaluate_security(
-            &self.inner.parsed,
+            &self.inner.main.parsed,
             &self.inner.binary_path,
             &self.inner.config,
         )?;
@@ -199,7 +198,7 @@ impl Loader<Checked> {
         }
 
         let dep_stats = loader::load_dependencies(
-            &inner.parsed,
+            &inner.main.parsed,
             &mut registry,
             binary_dir,
             inner.config.platform.fs(),
@@ -208,8 +207,8 @@ impl Loader<Checked> {
         dep_stats.record_to(&inner.tracer);
 
         // Arc clones are O(1) refcount increments — no heap allocation.
-        let main_data = inner.main_data.clone();
-        let main_parsed = inner.parsed.clone();
+        let main_data = inner.main.data.clone();
+        let main_parsed = inner.main.parsed.clone();
         let main_load_start = Instant::now();
         let app_idx = registry.load_preparsed("__main__", main_parsed, main_data)?;
         let main_load_time = main_load_start.elapsed();

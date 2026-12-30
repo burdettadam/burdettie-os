@@ -261,7 +261,7 @@ pub(super) fn run_native(
     log::info!("Loaded {} images (including main)", registry.images().len());
 
     // 7. Apply fixups across all images with shim-aware resolver
-    registry.apply_all_fixups(&composite)?;
+    registry.apply_all_fixups_with_cache(&composite, Some(&main.fixups))?;
     tracer.record(EventKind::Pipeline, "fixups applied to all images");
 
     // The guard borrows all fixed mappings before any guest initializer runs.

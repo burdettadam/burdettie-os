@@ -26,7 +26,7 @@ impl Loader<Mapped> {
                 .registry
                 .as_mut()
                 .expect("registry set in map_images");
-            registry.apply_all_fixups(&composite)?;
+            registry.apply_all_fixups_with_cache(&composite, Some(&self.inner.main.fixups))?;
             // Patch TLV thunks before protect() makes __DATA read-only
             for loaded in registry.images() {
                 macho_exec::patch_tlv_thunks(&loaded.image, &loaded.parsed);
