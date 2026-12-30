@@ -10,7 +10,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DIALOG_PACKAGES = {"rfd", "objc2-app-kit"}
 WINDOW_PACKAGES = {"window-backend-darwin", "winit", "softbuffer"}
-REQUIRED_PACKAGES = {"macho-inspect", "macho-runtime", "cf-lite"}
+REQUIRED_PACKAGES = {"macho-inspect", "macho-parse", "macho-objc"}
+RUNTIME_PACKAGES = {"macho-runtime", "cf-lite", "macho-exec", "libsystem-shims"}
 
 
 def check_graph(target, offline, name, feature_args, present, absent):
@@ -43,10 +44,15 @@ def main():
                         help="require the locked Cargo inputs to be cached")
     args = parser.parse_args()
     cases = (
-        ("headless", ["--no-default-features"], set(), DIALOG_PACKAGES | WINDOW_PACKAGES),
-        ("default", [], DIALOG_PACKAGES, WINDOW_PACKAGES),
+        ("reports", ["--no-default-features"], set(),
+         RUNTIME_PACKAGES | DIALOG_PACKAGES | WINDOW_PACKAGES |
+         {"graphics-core", "burdettie-services", "macho-map", "macho-resolve",
+          "macho-run-plan", "trust-policy", "runtime-diagnostics"}),
+        ("headless", ["--no-default-features", "--features", "runtime"],
+         RUNTIME_PACKAGES, DIALOG_PACKAGES | WINDOW_PACKAGES),
+        ("default", [], RUNTIME_PACKAGES | DIALOG_PACKAGES, WINDOW_PACKAGES),
         ("explicit-gui", ["--no-default-features", "--features", "gui"],
-         DIALOG_PACKAGES | WINDOW_PACKAGES, set()),
+         RUNTIME_PACKAGES | DIALOG_PACKAGES | WINDOW_PACKAGES, set()),
     )
     try:
         for name, features, present, absent in cases:

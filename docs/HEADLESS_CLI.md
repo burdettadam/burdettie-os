@@ -7,11 +7,20 @@ It is enabled by default in [cf-lite](../crates/cf-lite/Cargo.toml),
 ordinary builds retain their existing open/save panels. The CLI's explicit
 `gui` feature also enables it.
 
-For a console-only dependency graph, select the CLI package and disable its
-default features:
+For metadata work, use the report-only build. It supports thin and universal
+images, CPU selection, text, JSON, full JSON and detailed metadata reports.
+It excludes the runtime, services and graphics. Execution, planning, resolution,
+security and execution diagnostics are unavailable and their flags are rejected.
 
 ```sh
-cargo build --locked -p macho-inspect --no-default-features --target x86_64-apple-darwin
+cargo build --locked -p macho-inspect --no-default-features
+```
+
+If you previously used `--no-default-features` to run a guest without dialogs,
+add `--features runtime` to keep that behavior.
+
+```sh
+cargo build --locked -p macho-inspect --no-default-features --features runtime --target x86_64-apple-darwin
 ```
 
 This selects the intended dependencies; it is not a complete cross-build recipe.
@@ -19,11 +28,12 @@ A suitable Rust standard library, SDK, linker and target libraries are still
 required. Their compatibility with a bare Darwin guest is not established by
 Cargo resolution or a Linux build.
 
-| CLI selection | Native macOS file dialogs | Window backend |
-| --- | --- | --- |
-| Default features | Enabled | Disabled |
-| `--no-default-features` | Disabled | Disabled |
-| `--no-default-features --features gui` | Enabled | Enabled |
+| CLI selection | Execution | Native macOS file dialogs | Window backend |
+| --- | --- | --- | --- |
+| Default features | Enabled | Enabled | Disabled |
+| `--no-default-features` | Disabled | Disabled | Disabled |
+| `--no-default-features --features runtime` | Enabled | Disabled | Disabled |
+| `--no-default-features --features gui` | Enabled | Enabled | Enabled |
 
 Without the native dialog backend, [NSSavePanel and NSOpenPanel](../crates/cf-lite/src/nsopenpanel.rs) `runModal`
 return `NSModalResponseCancel`. They do not open a host dialog or report a new
@@ -44,7 +54,8 @@ Run the locked dependency-graph regression and the focused panel tests:
 ```sh
 python3 scripts/check_headless_cli_dependencies.py
 cargo test --locked -p cf-lite --no-default-features --lib nsopenpanel::tests
-cargo check --locked -p macho-inspect --no-default-features
+cargo test --locked -p macho-inspect --no-default-features
+cargo test --locked -p macho-inspect --no-default-features --features runtime
 ```
 
 The graph script checks `x86_64-apple-darwin` by default and accepts
@@ -54,9 +65,9 @@ graphs retain the intended dependencies. It needs Cargo, but no Apple SDK or
 target standard library. Cargo may acquire locked registry packages; add
 `--offline` to require cached inputs.
 
-With Rust 1.93.0 on the Linux development host, all three x86_64 Darwin graph
-checks pass, all seven focused panel tests pass, and the headless CLI passes
-`cargo check`. These checks do not establish Darwin linking, native macOS dialog
+With Rust 1.93.0 on the Linux development host, all four Darwin profiles resolve
+for both x86_64 and ARM64. Linux tests cover the three console profiles and
+the seven focused panel tests. These checks do not establish Darwin linking, native macOS dialog
 behavior, guest execution or security enforcement. Dynamic framework lookups,
 Rust standard-library assumptions and the runtime's other ABI requirements
 still need separate qualification.

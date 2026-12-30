@@ -7,9 +7,11 @@ use macho_types::header::{CpuType, FatBinary};
 use macho_types::segment::TlvDescriptor;
 use serde::Serialize;
 
+#[cfg(feature = "runtime")]
 mod exec;
 mod print_info;
 mod print_text;
+#[cfg(feature = "runtime")]
 mod why_failed;
 
 #[derive(Parser)]
@@ -27,22 +29,27 @@ struct Cli {
     json_full: bool,
 
     /// Run security gate evaluation (Apple-default policy).
+    #[cfg(feature = "runtime")]
     #[arg(long)]
     security: bool,
 
     /// Show dependency resolution tree (transitive).
+    #[cfg(feature = "runtime")]
     #[arg(long)]
     resolve: bool,
 
     /// Show full execution plan (resolve + bind + init order).
+    #[cfg(feature = "runtime")]
     #[arg(long)]
     plan: bool,
 
     /// Map, fixup, and execute the binary in-process.
+    #[cfg(feature = "runtime")]
     #[arg(long)]
     exec: bool,
 
     /// Arguments to pass to the guest binary when using --exec.
+    #[cfg(feature = "runtime")]
     #[arg(long = "exec-args", num_args = 1.., allow_hyphen_values = true)]
     exec_args: Vec<String>,
 
@@ -87,6 +94,7 @@ struct Cli {
     rebase: bool,
 
     /// Diagnose why a binary would fail at runtime.
+    #[cfg(feature = "runtime")]
     #[arg(long)]
     why_failed: bool,
 
@@ -149,6 +157,31 @@ mod tests {
     use super::*;
     use macho_types::header::{FatArch, FatHeader};
 
+    #[test]
+    fn cli_only_advertises_supported_actions() {
+        for option in [
+            "--exec",
+            "--plan",
+            "--resolve",
+            "--security",
+            "--why-failed",
+        ] {
+            let result = Cli::try_parse_from(["macho-inspect", "fixture", option]);
+            if cfg!(feature = "runtime") {
+                assert!(result.is_ok(), "{option} should be available");
+            } else {
+                assert_eq!(
+                    result.err().map(|err| err.kind()),
+                    Some(clap::error::ErrorKind::UnknownArgument),
+                    "{option}"
+                );
+            }
+        }
+        for option in ["--json", "--json-full", "--relocs", "--codesig"] {
+            assert!(Cli::try_parse_from(["macho-inspect", "fixture", option]).is_ok());
+        }
+    }
+
     fn fat_with_arches(cpus: &[CpuType]) -> FatBinary {
         FatBinary {
             header: FatHeader {
@@ -209,7 +242,7 @@ fn main() {
     // code in the process uses the Apple alternate-string-layout ABI.
     // Without this, internal calls within the system libc++ operate on
     // guest strings using the wrong ABI and crash.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "runtime", target_os = "linux"))]
     {
         const APPLE_LIBCXX: &str = "/opt/apple-libcxx/libc++.so.1.0";
         if std::path::Path::new(APPLE_LIBCXX).exists() {
@@ -291,37 +324,7 @@ fn main() {
         (parsed, data.as_slice())
     };
 
-    let abs_path = fs::canonicalize(&cli.path).unwrap_or_else(|_| cli.path.clone());
-
-    if cli.exec {
-        #[cfg(feature = "gui")]
-        if cli.gui {
-            cf_lite::gui_bridge::set_gui_bridge(Box::new(
-                window_backend_darwin::WinitGuiBridge::new(),
-            ));
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        exec::print_exec(&parsed, data, &abs_path, &cli.exec_args);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            eprintln!("error: --exec is only supported on macOS and Linux");
-            std::process::exit(1);
-        }
-    } else if cli.why_failed {
-        why_failed::print_why_failed(&parsed, &abs_path, data);
-    } else if cli.plan {
-        print_info::print_plan(&parsed, &abs_path, data);
-    } else if cli.resolve {
-        print_info::print_resolve(&parsed, &abs_path);
-    } else if cli.json_full {
-        print_json_full(&parsed, data);
-    } else if cli.json {
-        print_json(&parsed);
-    } else {
-        let fixups = extract_fixups(&parsed, data);
-        let exports = extract_exports(&parsed, data);
-        print_text::print_text(&parsed, data, &fixups, &exports);
-    }
+    print_primary(&cli, &parsed, data);
 
     if cli.symbols {
         print_text::print_symbols(&parsed);
@@ -459,8 +462,51 @@ fn main() {
         }
     }
 
+    #[cfg(feature = "runtime")]
     if cli.security {
         print_info::print_security(&parsed, &cli.path, data);
+    }
+}
+
+fn print_primary(cli: &Cli, parsed: &ParsedMachO, data: &[u8]) {
+    #[cfg(feature = "runtime")]
+    let abs_path = fs::canonicalize(&cli.path).unwrap_or_else(|_| cli.path.clone());
+
+    #[cfg(feature = "runtime")]
+    if cli.exec {
+        #[cfg(feature = "gui")]
+        if cli.gui {
+            cf_lite::gui_bridge::set_gui_bridge(Box::new(
+                window_backend_darwin::WinitGuiBridge::new(),
+            ));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        exec::print_exec(parsed, data, &abs_path, &cli.exec_args);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            eprintln!("error: --exec is only supported on macOS and Linux");
+            std::process::exit(1);
+        }
+        return;
+    } else if cli.why_failed {
+        why_failed::print_why_failed(parsed, &abs_path, data);
+        return;
+    } else if cli.plan {
+        print_info::print_plan(parsed, &abs_path, data);
+        return;
+    } else if cli.resolve {
+        print_info::print_resolve(parsed, &abs_path);
+        return;
+    }
+
+    if cli.json_full {
+        print_json_full(parsed, data);
+    } else if cli.json {
+        print_json(parsed);
+    } else {
+        let fixups = extract_fixups(parsed, data);
+        let exports = extract_exports(parsed, data);
+        print_text::print_text(parsed, data, &fixups, &exports);
     }
 }
 

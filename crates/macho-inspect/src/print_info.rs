@@ -1,12 +1,17 @@
 //! Specialized info printers: resolve, plan, security, codesig.
 
+#[cfg(feature = "runtime")]
 use std::path::Path;
 
 use macho_parse::{verify_page_hashes, ParsedMachO};
+#[cfg(feature = "runtime")]
 use macho_resolve::ResolutionPlan;
+#[cfg(feature = "runtime")]
 use macho_run_plan::ExecutionPlan;
+#[cfg(feature = "runtime")]
 use trust_policy::TrustPolicy;
 
+#[cfg(feature = "runtime")]
 pub fn print_resolve(parsed: &ParsedMachO, binary_path: &Path) {
     let plan = ResolutionPlan::from_parsed_transitive(parsed, binary_path.to_path_buf());
 
@@ -44,11 +49,13 @@ pub fn print_resolve(parsed: &ParsedMachO, binary_path: &Path) {
     }
 }
 
+#[cfg(feature = "runtime")]
 pub fn print_plan(parsed: &ParsedMachO, binary_path: &Path, data: &[u8]) {
     let plan = ExecutionPlan::from_parsed_full(parsed, binary_path.to_path_buf(), data);
     print!("{}", plan.display());
 }
 
+#[cfg(feature = "runtime")]
 pub fn print_security(parsed: &ParsedMachO, binary_path: &Path, data: &[u8]) {
     println!("\n=== Security Evaluation (Apple-default policy) ===");
 

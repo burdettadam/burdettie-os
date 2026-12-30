@@ -13,40 +13,46 @@ path = "src/main.rs"
 [dependencies]
 macho-types    = { workspace = true }
 macho-parse    = { workspace = true }
-macho-resolve  = { workspace = true }
-macho-run-plan = { workspace = true }
-macho-exec     = { workspace = true }
+macho-resolve  = { workspace = true, optional = true }
+macho-run-plan = { workspace = true, optional = true }
+macho-exec     = { workspace = true, optional = true }
 macho-objc     = { workspace = true }
-macho-map      = { workspace = true }
 # Direct paths permit opting out of workspace defaults on Rust 1.93.
-macho-runtime  = { path = "../macho-runtime", default-features = false }
-libsystem-shims = { workspace = true }
-objc-runtime   = { workspace = true }
-cf-lite        = { path = "../cf-lite", default-features = false }
-runtime-diagnostics = { workspace = true }
-platform-core  = { workspace = true }
-trust-policy   = { workspace = true }
-burdettie-domain-map  = { workspace = true }
-burdettie-services    = { workspace = true }
-burdettie-log-pipeline = { workspace = true }
+macho-runtime  = { path = "../macho-runtime", default-features = false, optional = true }
+libsystem-shims = { workspace = true, optional = true }
+objc-runtime   = { workspace = true, optional = true }
+cf-lite        = { path = "../cf-lite", default-features = false, optional = true }
+platform-core  = { workspace = true, optional = true }
+trust-policy   = { workspace = true, optional = true }
+burdettie-domain-map  = { workspace = true, optional = true }
+burdettie-services    = { workspace = true, optional = true }
+burdettie-log-pipeline = { workspace = true, optional = true }
 window-backend-darwin = { workspace = true, optional = true }
 clap           = { workspace = true }
 serde_json     = { workspace = true }
 serde          = { workspace = true }
 env_logger     = { workspace = true }
-log            = { workspace = true }
+log            = { workspace = true, optional = true }
 
 [features]
 default = ["host-dialogs"]
-host-dialogs = ["cf-lite/host-dialogs", "macho-runtime/host-dialogs"]
+# With defaults disabled the CLI only reads and reports metadata.
+runtime = [
+    "dep:macho-resolve", "dep:macho-run-plan", "dep:macho-exec", "dep:macho-runtime",
+    "dep:libsystem-shims", "dep:objc-runtime", "dep:cf-lite", "dep:platform-core",
+    "dep:trust-policy", "dep:burdettie-domain-map", "dep:burdettie-services",
+    "dep:burdettie-log-pipeline", "dep:log", "dep:platform-darwin-host",
+    "dep:platform-linux", "dep:libc",
+]
+host-dialogs = ["runtime", "cf-lite/host-dialogs", "macho-runtime/host-dialogs"]
 gui = ["host-dialogs", "dep:window-backend-darwin", "window-backend-darwin/guest-appkit"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-platform-darwin-host = { workspace = true }
+platform-darwin-host = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-platform-linux       = { workspace = true }
-libc                 = { workspace = true }
+platform-linux       = { workspace = true, optional = true }
+libc                 = { workspace = true, optional = true }
 
 [lints]
 workspace = true
