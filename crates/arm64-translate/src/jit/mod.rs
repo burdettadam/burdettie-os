@@ -9,6 +9,9 @@
 //! - `JitCache` — maps block-start PC → compiled native function pointer
 //! - `compile_block()` — translates `&[Instruction]` to native aarch64
 
+// Keep instruction encoding testable on every host without compiling
+// the native emitter into interpreter-only builds.
+#[cfg(any(target_arch = "aarch64", test))]
 mod emit;
 
 use std::collections::HashMap;
@@ -205,8 +208,10 @@ pub struct JitCache {
     /// Compiled block function pointers, keyed by block-start PC.
     blocks: HashMap<u64, JitBlockFn>,
     /// The executable code buffer.
+    #[cfg(target_arch = "aarch64")]
     code: CodeBuffer,
     /// Requested buffer size for lazy allocation.
+    #[cfg(target_arch = "aarch64")]
     buffer_size: usize,
     /// Number of blocks compiled.
     pub compiled_count: u64,
@@ -221,13 +226,17 @@ pub struct JitCache {
 impl JitCache {
     /// Create a new JIT cache with the given code buffer size and hotness threshold.
     pub fn new(buffer_size: usize, hot_threshold: u64) -> Self {
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = buffer_size;
         Self {
             blocks: HashMap::new(),
+            #[cfg(target_arch = "aarch64")]
             code: CodeBuffer::new_lazy(),
             compiled_count: 0,
             exec_count: 0,
             hot_threshold,
             counters: HashMap::new(),
+            #[cfg(target_arch = "aarch64")]
             buffer_size,
         }
     }

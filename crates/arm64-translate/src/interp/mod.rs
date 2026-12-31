@@ -339,9 +339,11 @@ impl Interpreter {
             // ── Tier 2: JIT execution for hot blocks ──────────────────────
             // Only run a complete compiled block if it fits the remaining
             // shared budget. Interpret the tail one instruction at a time.
+            #[cfg(target_arch = "aarch64")]
             let cached_block_fits = self.block_cache.blocks.get(&pc).is_some_and(|block| {
                 block.len() as u64 <= self.instruction_limit - self.instruction_count
             });
+            #[cfg(target_arch = "aarch64")]
             if cached_block_fits {
                 if let Some(jit_fn) = self.jit_cache.get(pc) {
                     let insn_count =
@@ -357,18 +359,22 @@ impl Interpreter {
             }
 
             // ── Tier 1: Block cache lookup / build ────────────────────────
-            if !self.block_cache.blocks.contains_key(&pc) {
-                let insns = BlockCache::build(pc, &self.mem);
-                self.block_cache.blocks.insert(pc, insns.into());
-                self.block_cache.misses += 1;
-            } else {
-                self.block_cache.hits += 1;
-            }
+            // Clone the Arc before execution so callbacks can reuse this cache.
+            use std::collections::hash_map::Entry;
+            let block = match self.block_cache.blocks.entry(pc) {
+                Entry::Occupied(hit) => {
+                    self.block_cache.hits += 1;
+                    Arc::clone(hit.get())
+                }
+                Entry::Vacant(slot) => {
+                    self.block_cache.misses += 1;
+                    Arc::clone(slot.insert(BlockCache::build(pc, &self.mem).into()))
+                }
+            };
 
-            // Arc::clone is O(1) and releases the HashMap borrow immediately.
-            let block = Arc::clone(self.block_cache.blocks.get(&pc).unwrap());
-
-            // ── Tier 2: Attempt JIT compilation for hot blocks ────────────
+            // Only an ARM64 host can use the native emitter. Other hosts
+            // need neither a second lookup nor a per-PC hotness counter.
+            #[cfg(target_arch = "aarch64")]
             if block.len() as u64 <= self.instruction_limit - self.instruction_count
                 && self.jit_cache.is_hot(pc)
             {

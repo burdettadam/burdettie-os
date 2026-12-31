@@ -34,14 +34,6 @@ const fn gpr_offset(n: u8) -> u32 {
     (n as u32) * 8
 }
 
-/// Offset of `sp` in CpuState (after x[31]).
-#[allow(dead_code)]
-const SP_OFFSET: u32 = 31 * 8;
-
-/// Offset of `pc` in CpuState.
-#[allow(dead_code)]
-const PC_OFFSET: u32 = 32 * 8;
-
 /// Offset of `nzcv.n` in CpuState.
 const NZCV_N_OFFSET: u32 = std::mem::offset_of!(CpuState, nzcv) as u32;
 const NZCV_Z_OFFSET: u32 = NZCV_N_OFFSET + std::mem::offset_of!(Nzcv, z) as u32;
@@ -50,7 +42,6 @@ const NZCV_V_OFFSET: u32 = NZCV_N_OFFSET + std::mem::offset_of!(Nzcv, v) as u32;
 
 /// Emit a compiled block. Returns `Some(())` on success, `None` if the block
 /// contains instructions we can't JIT.
-#[cfg(target_arch = "aarch64")]
 pub(super) fn emit_block(code: &mut CodeBuffer, block: &[Instruction]) -> Option<()> {
     // Prologue: save callee-saved registers, set up CpuState/Memory pointers.
     //   stp x29, x30, [sp, #-48]!
@@ -570,15 +561,8 @@ pub(super) fn emit_block(code: &mut CodeBuffer, block: &[Instruction]) -> Option
     Some(())
 }
 
-/// On non-aarch64, block emission always fails.
-#[cfg(not(target_arch = "aarch64"))]
-pub(super) fn emit_block(_code: &mut CodeBuffer, _block: &[Instruction]) -> Option<()> {
-    None
-}
-
 // ── Helper: load a guest GPR from CpuState[x19] into host register ──────────
 
-#[cfg(target_arch = "aarch64")]
 fn emit_load_guest_gpr(code: &mut CodeBuffer, host_reg: u8, guest_reg: u8, sf: bool) {
     if guest_reg == 31 {
         // XZR / WZR — zero
@@ -595,7 +579,6 @@ fn emit_load_guest_gpr(code: &mut CodeBuffer, host_reg: u8, guest_reg: u8, sf: b
     }
 }
 
-#[cfg(target_arch = "aarch64")]
 fn emit_store_guest_gpr(code: &mut CodeBuffer, host_reg: u8, guest_reg: u8, sf: bool) {
     if guest_reg == 31 {
         return; // Writes to XZR are discarded
@@ -616,7 +599,6 @@ fn emit_store_guest_gpr(code: &mut CodeBuffer, host_reg: u8, guest_reg: u8, sf: 
 /// After a flag-setting native instruction (ADDS/SUBS/ANDS), read host NZCV
 /// and store each bit into the guest CpuState NZCV struct.
 /// Uses x2, x3 as scratch.
-#[cfg(target_arch = "aarch64")]
 fn emit_store_nzcv_from_host(code: &mut CodeBuffer) {
     // MRS x2, NZCV → x2[31]=N, [30]=Z, [29]=C, [28]=V
     code.emit32(0xD53B4202); // MRS X2, NZCV
@@ -644,7 +626,6 @@ fn emit_store_nzcv_from_host(code: &mut CodeBuffer) {
 /// Before a conditional instruction (CSEL etc.), load guest NZCV flags and
 /// set the host NZCV register accordingly.
 /// Uses x2, x3, x4, x5 as scratch.
-#[cfg(target_arch = "aarch64")]
 fn emit_load_nzcv_to_host(code: &mut CodeBuffer) {
     // Load each flag byte from CpuState
     code.emit32(enc_ldrb_from_cpu(2, NZCV_N_OFFSET)); // x2 = N
@@ -667,7 +648,6 @@ fn emit_load_nzcv_to_host(code: &mut CodeBuffer) {
 
 /// Emit a flexible ADD of an unsigned 32-bit immediate.
 /// Returns false if the immediate can't be encoded.
-#[cfg(target_arch = "aarch64")]
 fn emit_add_imm_flexible(code: &mut CodeBuffer, rd: u8, rn: u8, imm: u32) -> bool {
     if imm <= 0xFFF {
         code.emit32(enc_add_imm(true, rd, rn, imm as u16, false));
@@ -697,7 +677,6 @@ fn emit_add_imm_flexible(code: &mut CodeBuffer, rd: u8, rn: u8, imm: u32) -> boo
 }
 
 /// Emit ADD/SUB for a signed offset.
-#[cfg(target_arch = "aarch64")]
 fn emit_add_imm_signed(code: &mut CodeBuffer, rd: u8, rn: u8, imm: i32) -> bool {
     if imm >= 0 {
         emit_add_imm_flexible(code, rd, rn, imm as u32)
@@ -718,7 +697,6 @@ fn emit_add_imm_signed(code: &mut CodeBuffer, rd: u8, rn: u8, imm: i32) -> bool 
 }
 
 /// Load a 64-bit immediate into a host register using MOVZ+MOVK.
-#[cfg(target_arch = "aarch64")]
 fn emit_load_imm64(code: &mut CodeBuffer, rd: u8, imm: u64) {
     code.emit32(enc_movz(rd, (imm & 0xFFFF) as u16, 0));
     if imm > 0xFFFF {
@@ -1130,6 +1108,22 @@ fn enc_csneg(sf: bool, rd: u8, rn: u8, rm: u8, cond: Condition) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emit_complete_block_into_plain_storage() {
+        // Inspect the encoded words without executing them. The backing array
+        // belongs to this test, so the mmap buffer destructor must not run.
+        let mut words = [0_u32; 64];
+        let mut code = std::mem::ManuallyDrop::new(CodeBuffer {
+            ptr: words.as_mut_ptr().cast(),
+            len: std::mem::size_of_val(&words),
+            offset: 0,
+            attempted: true,
+        });
+        assert_eq!(emit_block(&mut code, &[Instruction::Nop]), Some(()));
+        let used = code.current_offset() / 4;
+        assert_eq!(words[used - 1], 0xd65f_03c0); // RET
+    }
 
     #[test]
     fn test_enc_add_imm() {
