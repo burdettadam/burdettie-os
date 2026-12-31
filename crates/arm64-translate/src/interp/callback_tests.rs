@@ -58,3 +58,40 @@ fn shared_instruction_budget_stops_inside_a_hot_block() {
     assert_eq!(test.interp.cpu.pc, test.code_base + 8);
     assert!(test.interp.block_cache.hits > 0);
 }
+
+#[test]
+fn last_branch_to_host_returns_from_the_guest() {
+    // Optimized initializers can end in B to an import stub, then BR X16.
+    // Neither branch replaces the top-level return address in LR.
+    let mut test = test_interp(&[enc_b(4), enc_br(16)]);
+    test.interp.cpu.x[16] = 0x1000;
+    test.interp
+        .ffi
+        .register(0x1000, "host", Box::new(|_| FfiResult::Return(42)));
+    assert!(matches!(test.run(), ExitReason::Returned { code: 42 }));
+    assert_eq!(test.interp.instruction_count, 2);
+}
+
+#[test]
+fn tail_call_preserves_full_result_and_host_return_address() {
+    let mut test = test_interp(&[enc_br(16)]);
+    test.interp.cpu.x[16] = 0x1000;
+    test.interp.cpu.x[30] = 0x2000;
+    test.interp.ffi.register(
+        0x1000,
+        "host",
+        Box::new(|_| FfiResult::ReturnFull {
+            x0: 1,
+            x1: 2,
+            d0: 3,
+            d1: 4,
+        }),
+    );
+    assert!(matches!(
+        test.run(),
+        ExitReason::ReturnedToHost { lr: 0x2000 }
+    ));
+    assert_eq!(&test.interp.cpu.x[..2], &[1, 2]);
+    assert_eq!(test.interp.cpu.read_d(0), 3);
+    assert_eq!(test.interp.cpu.read_d(1), 4);
+}

@@ -110,23 +110,7 @@ impl Interpreter {
                 }
                 self.cpu.pc = target;
             }
-            Instruction::Ret { rn } => {
-                let target = self.cpu.read_reg(rn);
-                if target == SENTINEL_LR {
-                    log::trace!(
-                        "RET to sentinel: x0={:#x} sp={:#x}",
-                        self.cpu.x[0],
-                        self.cpu.sp
-                    );
-                    return StepResult::Exit(ExitReason::Returned {
-                        code: self.cpu.x[0] as i64,
-                    });
-                }
-                if !self.mem.is_valid(target) {
-                    return StepResult::Exit(ExitReason::ReturnedToHost { lr: target });
-                }
-                self.cpu.pc = target;
-            }
+            Instruction::Ret { rn } => return self.return_to(self.cpu.read_reg(rn)),
             Instruction::Bcond { cond, offset } => {
                 if cond.eval(self.cpu.nzcv) {
                     self.cpu.pc = offset as u64;
@@ -311,6 +295,27 @@ impl Interpreter {
         StepResult::Continue
     }
 
+    // A tail branch to an import stub preserves LR. Once the host call
+    // completes, treat its return exactly like a guest RET, including the
+    // sentinel used by top-level entries and nested callbacks.
+    fn return_to(&mut self, target: u64) -> StepResult {
+        if target == SENTINEL_LR {
+            log::trace!(
+                "RET to sentinel: x0={:#x} sp={:#x}",
+                self.cpu.x[0],
+                self.cpu.sp
+            );
+            return StepResult::Exit(ExitReason::Returned {
+                code: self.cpu.x[0] as i64,
+            });
+        }
+        if !self.mem.is_valid(target) {
+            return StepResult::Exit(ExitReason::ReturnedToHost { lr: target });
+        }
+        self.cpu.pc = target;
+        StepResult::Continue
+    }
+
     /// Handle an FFI call: extract args from registers, call the host function,
     /// and process the result (return, exit, or tail-call).
     fn do_ffi_call(&mut self, target: u64, _call_pc: u64) -> StepResult {
@@ -356,16 +361,14 @@ impl Interpreter {
         match result {
             crate::ffi::FfiResult::Return(val) => {
                 self.cpu.x[0] = val;
-                self.cpu.pc = self.cpu.x[30];
-                StepResult::Continue
+                self.return_to(self.cpu.x[30])
             }
             crate::ffi::FfiResult::ReturnFull { x0, x1, d0, d1 } => {
                 self.cpu.x[0] = x0;
                 self.cpu.x[1] = x1;
                 self.cpu.write_d(0, d0);
                 self.cpu.write_d(1, d1);
-                self.cpu.pc = self.cpu.x[30];
-                StepResult::Continue
+                self.return_to(self.cpu.x[30])
             }
             crate::ffi::FfiResult::Exit(code) => {
                 StepResult::Exit(ExitReason::Exit { code: code as i64 })
