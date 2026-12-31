@@ -7,6 +7,12 @@ pub trait FilesystemProvider: Send + Sync {
     /// Read the entire contents of a file.
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
 
+    /// Read the entire current file, optionally reusing an empty allocation.
+    /// Providers with their own read policy retain it by default.
+    fn read_reusing(&self, path: &Path, _empty: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        self.read(path)
+    }
+
     /// Check whether a path exists.
     fn exists(&self, path: &Path) -> bool;
 

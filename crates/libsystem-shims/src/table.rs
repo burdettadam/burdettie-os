@@ -5,6 +5,7 @@
 //! resolution chain: shim table → image exports → host fallback.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Batch-register shims into a [`ShimTable`].
 ///
@@ -41,7 +42,9 @@ pub struct ShimEntry {
 /// then falls back to image exports and finally the host process.
 #[derive(Debug, Default, Clone)]
 pub struct ShimTable {
-    entries: HashMap<&'static str, ShimEntry>,
+    // Runtime contexts normally only read the cached table. Keep clone
+    // inexpensive while preserving independent mutation for callers.
+    entries: Arc<HashMap<&'static str, ShimEntry>>,
 }
 
 impl ShimTable {
@@ -52,20 +55,20 @@ impl ShimTable {
     /// Create a shim table with pre-reserved capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: Arc::new(HashMap::with_capacity(capacity)),
         }
     }
 
     /// Reserve additional capacity for upcoming shim registrations.
     pub fn reserve(&mut self, additional: usize) {
-        self.entries.reserve(additional);
+        Arc::make_mut(&mut self.entries).reserve(additional);
     }
 
     /// Register a shim function under the given symbol name.
     ///
     /// The name should include the leading underscore (e.g. `_getprogname`).
     pub fn register(&mut self, name: &'static str, address: u64, description: &'static str) {
-        self.entries.insert(
+        Arc::make_mut(&mut self.entries).insert(
             name,
             ShimEntry {
                 name,
@@ -133,6 +136,21 @@ impl ShimTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloned_tables_share_entries_until_modified() {
+        let mut cached = ShimTable::new();
+        cached.register("_sample", 1, "original");
+        let mut local = cached.clone();
+        assert!(Arc::ptr_eq(&cached.entries, &local.entries));
+        local.register("_sample", 2, "override");
+        local.reserve(8);
+        local.register("_local", 3, "private to this run");
+        assert_eq!(cached.resolve("_sample"), Some(1));
+        assert_eq!(cached.resolve("_local"), None);
+        assert_eq!(local.resolve("_sample"), Some(2));
+        assert_eq!(local.resolve("_local"), Some(3));
+    }
 
     #[test]
     fn register_and_resolve() {

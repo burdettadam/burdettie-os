@@ -35,7 +35,15 @@ impl RuntimeContext {
         }
 
         // Cold path: build the full table, then cache it for subsequent runs.
-        let mut table = ShimTable::with_capacity(512);
+        // The default table has about 2,450 entries on Linux. Account for
+        // the largest groups up front so registration avoids rehashing.
+        let capacity = match (shim_set.darwin_stubs, shim_set.foundation) {
+            (true, true) => 2500,
+            (true, false) => 1700,
+            (false, true) => 1200,
+            (false, false) => 512,
+        };
+        let mut table = ShimTable::with_capacity(capacity);
 
         if shim_set.process {
             libsystem_shims::ProcessShims::install(&mut table, shim_config);

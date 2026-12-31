@@ -1,6 +1,7 @@
 //! Linux filesystem via std::fs.
 
 use platform_core::fs::FilesystemProvider;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub struct LinuxFilesystem;
@@ -8,6 +9,15 @@ pub struct LinuxFilesystem;
 impl FilesystemProvider for LinuxFilesystem {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    fn read_reusing(&self, path: &Path, mut buffer: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        if buffer.capacity() == 0 {
+            return self.read(path);
+        }
+        buffer.clear();
+        std::fs::File::open(path)?.read_to_end(&mut buffer)?;
+        Ok(buffer)
     }
 
     fn exists(&self, path: &Path) -> bool {

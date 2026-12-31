@@ -109,6 +109,9 @@ impl RuntimeTracer {
 
     /// Record a machine-parseable performance timing event.
     pub fn record_perf_timing(&self, scope: &str, name: &str, duration: Duration) {
+        if !self.is_enabled() {
+            return;
+        }
         self.record(
             EventKind::Pipeline,
             format!("perf|{scope}|timing|{name}|{}", duration.as_micros()),
@@ -117,6 +120,9 @@ impl RuntimeTracer {
 
     /// Record a machine-parseable performance counter event.
     pub fn record_perf_counter(&self, scope: &str, name: &str, value: u64) {
+        if !self.is_enabled() {
+            return;
+        }
         self.record(
             EventKind::Pipeline,
             format!("perf|{scope}|counter|{name}|{value}"),

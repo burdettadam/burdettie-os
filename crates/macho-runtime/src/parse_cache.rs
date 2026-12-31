@@ -2,6 +2,7 @@
 //! file, including the FAT table and every unselected slice. Read through
 //! the current platform on every invocation, even after a runtime reset.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -27,6 +28,13 @@ type ByPath = HashMap<PathBuf, CachedBinary>;
 // A native and an interpreted launch can select different slices of one revision.
 static CACHE: LazyLock<Mutex<HashMap<u32, ByPath>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// Reuse one small allocation per loader thread. Never keep a borrow across
+// platform callbacks, retain a large universal binary, or skip a fresh read.
+const MAX_READ_CAPACITY: usize = 256 * 1024;
+thread_local! {
+    static READ_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 fn lookup(cpu: CpuType, path: &Path, digest: &[u8; 32]) -> Option<CachedBinary> {
     CACHE
         .lock()
@@ -48,14 +56,28 @@ pub(crate) fn load_main(
     let source = config
         .platform
         .fs()
-        .read(path)
+        .read_reusing(path, READ_BUFFER.take())
         .map_err(|source| RuntimeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
     // Keep the original parse-only preference on hosts without a native backend.
     let cpu = crate::exit_lifecycle::route_cpu(route).unwrap_or(CpuType::Arm64);
-    let source_sha256 = Sha256::digest(&source).into();
+    let result = lookup_or_parse(path, cpu, &source);
+    if source.capacity() <= MAX_READ_CAPACITY {
+        let mut empty = source;
+        empty.clear();
+        READ_BUFFER.set(empty);
+    }
+    result
+}
+
+fn lookup_or_parse(
+    path: &Path,
+    cpu: CpuType,
+    source: &[u8],
+) -> Result<(CachedBinary, bool), RuntimeError> {
+    let source_sha256 = Sha256::digest(source).into();
     if let Some(hit) = lookup(cpu, path, &source_sha256) {
         return Ok((hit, true));
     }
@@ -75,7 +97,7 @@ pub(crate) fn load_main(
     }
 
     // The mapper must see the same bytes against which offsets were decoded.
-    let (parsed, selected) = macho_parse::parse_auto_with_slice(&source, cpu)?;
+    let (parsed, selected) = macho_parse::parse_auto_with_slice(source, cpu)?;
     let data = Arc::from(selected);
     let parsed = Arc::new(parsed);
     let image = CachedBinary {
@@ -151,6 +173,33 @@ mod tests {
             ExitRoute::Arm64Interpreter,
         )
         .expect("load fixture")
+    }
+
+    #[test]
+    fn repeated_reads_follow_growth_truncation_and_limit_retained_capacity() {
+        let dir = TempDirectory::new();
+        let path = dir.0.join("changing-size");
+        let small = image(1);
+        std::fs::write(&path, &small).unwrap();
+        assert!(!load(&path).1);
+        let mut large = small.clone();
+        large.resize(MAX_READ_CAPACITY + 1, 7);
+        std::fs::write(&path, &large).unwrap();
+        let (grown, hit) = load(&path);
+        assert!(!hit);
+        assert_eq!(&*grown.data, &large);
+        assert_eq!(READ_BUFFER.take().capacity(), 0);
+        std::fs::write(&path, &small).unwrap();
+        let (shrunk, hit) = load(&path);
+        assert!(!hit);
+        assert_eq!(&*shrunk.data, &small);
+        std::fs::write(&path, &small[..4]).unwrap();
+        assert!(load_main(
+            &path,
+            &RuntimeConfig::permissive(&path),
+            ExitRoute::Arm64Interpreter,
+        )
+        .is_err());
     }
 
     #[test]
