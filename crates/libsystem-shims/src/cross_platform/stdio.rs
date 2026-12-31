@@ -68,12 +68,12 @@ extern "C" {
         delim: libc::c_int,
         fp: *mut libc::FILE,
     ) -> libc::ssize_t;
-    fn vfprintf(
+    pub(super) fn vfprintf(
         fp: *mut libc::FILE,
         fmt: *const libc::c_char,
         ap: *mut libc::c_void,
     ) -> libc::c_int;
-    fn fprintf(fp: *mut libc::FILE, fmt: *const libc::c_char, ...) -> libc::c_int;
+    pub(super) fn fprintf(fp: *mut libc::FILE, fmt: *const libc::c_char, ...) -> libc::c_int;
     fn vfscanf(fp: *mut libc::FILE, fmt: *const libc::c_char, ap: *mut libc::c_void)
         -> libc::c_int;
 

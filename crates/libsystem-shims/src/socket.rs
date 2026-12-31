@@ -1263,6 +1263,10 @@ impl SocketShims {
 
 #[cfg(test)]
 mod tests {
+    // These translation tests pass the argument in a Rust register. The
+    // Apple ARM64 entry trampoline expects it on the guest stack instead.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use super::shim_ioctl_impl as shim_ioctl;
     use super::*;
 
     /// The shims consume Darwin sockaddr bytes even when tests run on Linux.

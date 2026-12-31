@@ -307,35 +307,12 @@ mod inner {
     // Re-export the shim functions at module level.
     pub use shims::*;
 
-    /// Extern declarations for the Linux v-variant functions.
-    /// The `ap` parameter is `va_list` which on aarch64 decays to a
-    /// pointer to the 32-byte struct.
+    use crate::cross_platform::stdio::{
+        fprintf, vfprintf, vfprintf_chk_shadow, vfprintf_shadow, vfscanf_shadow,
+    };
+
+    // On AArch64 the host va_list is passed by pointer to a 32-byte struct.
     extern "C" {
-        fn vfprintf(
-            stream: *mut libc::FILE,
-            format: *const libc::c_char,
-            ap: *const u8,
-        ) -> libc::c_int;
-
-        // Shadow wrappers that translate DarwinFile* → glibc FILE* before
-        // calling the real v-function. Defined in cross_platform/stdio.rs.
-        fn vfprintf_shadow(
-            darwin_fp: *mut u8,
-            fmt: *const libc::c_char,
-            ap: *mut libc::c_void,
-        ) -> libc::c_int;
-        fn vfscanf_shadow(
-            darwin_fp: *mut u8,
-            fmt: *const libc::c_char,
-            ap: *mut libc::c_void,
-        ) -> libc::c_int;
-        fn vfprintf_chk_shadow(
-            darwin_fp: *mut u8,
-            flag: libc::c_int,
-            fmt: *const libc::c_char,
-            ap: *mut libc::c_void,
-        ) -> libc::c_int;
-
         fn vprintf(format: *const libc::c_char, ap: *const u8) -> libc::c_int;
         fn vsnprintf(
             buf: *mut libc::c_char,
@@ -359,23 +336,11 @@ mod inner {
             format: *const libc::c_char,
             ap: *const u8,
         ) -> libc::c_int;
-        fn vfscanf(
-            stream: *mut libc::FILE,
-            format: *const libc::c_char,
-            ap: *const u8,
-        ) -> libc::c_int;
         fn vscanf(format: *const libc::c_char, ap: *const u8) -> libc::c_int;
         fn vsyslog(priority: libc::c_int, format: *const libc::c_char, ap: *const u8);
 
         // Fortified (_chk) v-variants — these take a buffer-size arg
         // but are otherwise identical to their non-chk counterparts.
-        #[link_name = "__vfprintf_chk"]
-        fn vfprintf_chk(
-            stream: *mut libc::FILE,
-            flag: libc::c_int,
-            format: *const libc::c_char,
-            ap: *const u8,
-        ) -> libc::c_int;
         #[link_name = "__vprintf_chk"]
         fn vprintf_chk(
             flag: libc::c_int,
@@ -1590,12 +1555,12 @@ mod inner {
                 .as_ptr()
         }
 
-        extern "C" {
-            fn fprintf(stream: *mut libc::FILE, format: *const libc::c_char, ...) -> libc::c_int;
-        }
-
         /// `err(eval, fmt, ap)` — print "progname: <msg>: <errno>\n" and exit.
-        extern "C" fn err_inner(eval: libc::c_int, fmt: *const libc::c_char, ap: *const u8) -> ! {
+        extern "C" fn err_inner(
+            eval: libc::c_int,
+            fmt: *const libc::c_char,
+            ap: *mut libc::c_void,
+        ) -> ! {
             unsafe {
                 let se = host_stderr();
                 let pn = progname_cstr();
@@ -1611,7 +1576,11 @@ mod inner {
         }
 
         /// `errx(eval, fmt, ap)` — print "progname: <msg>\n" and exit.
-        extern "C" fn errx_inner(eval: libc::c_int, fmt: *const libc::c_char, ap: *const u8) -> ! {
+        extern "C" fn errx_inner(
+            eval: libc::c_int,
+            fmt: *const libc::c_char,
+            ap: *mut libc::c_void,
+        ) -> ! {
             unsafe {
                 let se = host_stderr();
                 let pn = progname_cstr();
@@ -1629,7 +1598,7 @@ mod inner {
             eval: libc::c_int,
             code: libc::c_int,
             fmt: *const libc::c_char,
-            ap: *const u8,
+            ap: *mut libc::c_void,
         ) -> ! {
             unsafe {
                 let se = host_stderr();
@@ -1646,7 +1615,7 @@ mod inner {
         }
 
         /// `warn(fmt, ap)` — print "progname: <msg>: <errno>\n".
-        extern "C" fn warn_inner(fmt: *const libc::c_char, ap: *const u8) {
+        extern "C" fn warn_inner(fmt: *const libc::c_char, ap: *mut libc::c_void) {
             unsafe {
                 let se = host_stderr();
                 let pn = progname_cstr();
@@ -1661,7 +1630,7 @@ mod inner {
         }
 
         /// `warnx(fmt, ap)` — print "progname: <msg>\n".
-        extern "C" fn warnx_inner(fmt: *const libc::c_char, ap: *const u8) {
+        extern "C" fn warnx_inner(fmt: *const libc::c_char, ap: *mut libc::c_void) {
             unsafe {
                 let se = host_stderr();
                 let pn = progname_cstr();
@@ -1674,7 +1643,11 @@ mod inner {
         }
 
         /// `warnc(code, fmt, ap)` — print "progname: <msg>: strerror(code)\n".
-        extern "C" fn warnc_inner(code: libc::c_int, fmt: *const libc::c_char, ap: *const u8) {
+        extern "C" fn warnc_inner(
+            code: libc::c_int,
+            fmt: *const libc::c_char,
+            ap: *mut libc::c_void,
+        ) {
             unsafe {
                 let se = host_stderr();
                 let pn = progname_cstr();
