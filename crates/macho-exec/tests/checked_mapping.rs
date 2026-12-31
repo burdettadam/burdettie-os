@@ -57,6 +57,62 @@ fn out_of_order_segments_share_a_page_without_extending_beyond_it() -> Result<()
     image.protect()
 }
 
+#[test]
+fn writable_data_starts_on_an_independent_page_before_constructors() -> Result<(), ExecError> {
+    let mapper = default_mapper();
+    let page = mapper.page_size();
+    let mut text = synthetic_region("__TEXT", 0, 4096, 1);
+    text.protection |= VmProt::EXECUTE;
+    text.max_protection = text.protection;
+    let mut data = synthetic_region("__DATA", 4096, 4096, 1);
+    data.protection |= VmProt::WRITE;
+    data.max_protection = data.protection;
+    let plan = MappingPlan {
+        regions: vec![data, text],
+    };
+    let image = MappedImage::map(&plan, &[42], mapper, default_unwind())?;
+    let text = image.text_base()?;
+    let data = image.segment_ptr_mut("__DATA", 0).unwrap();
+    assert_eq!(data.addr() - text.addr(), 4096);
+    assert_eq!(data.addr() % page, 0);
+    assert_eq!(text.addr() % 4096, 0);
+    assert_eq!(0_u64.wrapping_add_signed(image.slide), text as u64);
+    image.protect_executable()?;
+    // SAFETY: both mapped segments contain the copied byte. Only the
+    // independently writable data page is modified, as by a constructor.
+    unsafe {
+        assert_eq!(*text, 42);
+        assert_eq!(*data, 42);
+        *data = 7;
+    }
+    image.protect()?;
+    // SAFETY: __DATA remains readable through finalization.
+    assert_eq!(unsafe { *data }, 7);
+    Ok(())
+}
+
+#[test]
+fn inseparable_code_and_data_fail_before_guest_execution() -> Result<(), ExecError> {
+    let mut text = synthetic_region("__TEXT", 0, 8, 1);
+    text.protection |= VmProt::EXECUTE;
+    text.max_protection = text.protection;
+    let mut data = synthetic_region("__DATA", 8, 8, 1);
+    data.protection |= VmProt::WRITE;
+    data.max_protection = data.protection;
+    let plan = MappingPlan {
+        regions: vec![text, data],
+    };
+    let image = MappedImage::map(&plan, &[1], default_mapper(), default_unwind())?;
+    for result in [image.protect_executable(), image.protect()] {
+        assert!(matches!(
+            result,
+            Err(ExecError::MprotectFailed { source, .. })
+                if source.kind() == std::io::ErrorKind::Unsupported
+        ));
+    }
+    Ok(())
+}
+
 /// Observe kernel permissions independently of the planner and MemoryMapper.
 #[cfg(target_os = "linux")]
 #[test]

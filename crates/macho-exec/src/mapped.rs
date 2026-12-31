@@ -70,6 +70,36 @@ pub struct MappedImage {
 // The pointer is always valid between construction and drop.
 unsafe impl Send for MappedImage {}
 
+/// A large host page can cover the end of code and the beginning of writable
+/// data. In the usual text-then-data layout, move the *whole* image forward
+/// so the first writable segment starts a host page. Keep the slide a multiple
+/// of 4 KiB for PC-relative page references (in particular ARM64 ADRP).
+/// Called only after the region extents and page size have been checked.
+fn image_prefix(regions: &[&MapRegion], base: u64, page: u64) -> u64 {
+    if page <= 4096 {
+        return 0;
+    }
+    let mut code_end = 0;
+    let mut data_start = u64::MAX;
+    for region in regions {
+        let offset = region.vmaddr - base;
+        if region.protection.contains(VmProt::EXECUTE) {
+            code_end = code_end.max(offset + region.vmsize);
+        }
+        if region.protection.contains(VmProt::WRITE) {
+            data_start = data_start.min(offset);
+        }
+    }
+    if code_end <= data_start
+        && code_end > (data_start & !(page - 1))
+        && data_start.is_multiple_of(4096)
+    {
+        page - (data_start % page)
+    } else {
+        0
+    }
+}
+
 impl MappedImage {
     /// The preferred load address (lowest vmaddr among mapped segments).
     ///
@@ -131,7 +161,17 @@ impl MappedImage {
         };
         let bounds = span.reservation(page_size as u64).map_err(|_| invalid())?;
         let min_vmaddr = bounds.start;
-        let alloc_size = usize::try_from(bounds.end - bounds.start).map_err(|_| invalid())?;
+        let prefix = image_prefix(&regions, min_vmaddr, page_size as u64);
+        let size = if prefix == 0 {
+            bounds.end - min_vmaddr
+        } else {
+            let end = span.reservation(1).map_err(|_| invalid())?.end;
+            (end - min_vmaddr)
+                .checked_add(prefix)
+                .and_then(|len| len.checked_next_multiple_of(page_size as u64))
+                .ok_or_else(invalid)?
+        };
+        let alloc_size = usize::try_from(size).map_err(|_| invalid())?;
         if alloc_size > isize::MAX as usize {
             return Err(invalid());
         }
@@ -144,12 +184,15 @@ impl MappedImage {
                 segment: "contiguous_region".to_string(),
                 source: std::io::Error::other(e.to_string()),
             })?;
-        let slide = (alloc_base as u64).wrapping_sub(min_vmaddr).cast_signed();
+        let slide = (alloc_base as u64)
+            .wrapping_add(prefix)
+            .wrapping_sub(min_vmaddr)
+            .cast_signed();
 
         // Place each segment at its correct relative offset
         let mut segments = Vec::with_capacity(regions.len());
         for region in &regions {
-            let offset_in_alloc = (region.vmaddr - min_vmaddr) as usize;
+            let offset_in_alloc = (prefix + (region.vmaddr - min_vmaddr)) as usize;
             // SAFETY: the validated span contains this nonempty segment.
             // The mapper returned a writable allocation of the rounded span.
             let seg_base = unsafe { alloc_base.add(offset_in_alloc) };
@@ -237,8 +280,8 @@ impl MappedImage {
     ///
     /// Uses page-aware protection: when the host page size is larger than
     /// the Mach-O segment alignment, multiple segments may share a host
-    /// page.  In that case the page receives the **union** of the
-    /// segments' declared permissions so that no segment loses access.
+    /// page. Use the union of compatible permissions. Reject a page
+    /// requiring both write and execute before guest code can run.
     /// Whole pages between segments are inaccessible after finalization.
     pub fn protect(&self) -> Result<(), ExecError> {
         self.protect_page_aware(false)
@@ -264,7 +307,7 @@ impl MappedImage {
             });
         }
         for seg in &self.segments {
-            if executable_only && !seg.protection.contains(VmProt::EXECUTE) {
+            if executable_only && !seg.protection.intersects(VmProt::EXECUTE | VmProt::WRITE) {
                 continue;
             }
             let start = seg.base as usize;
@@ -284,7 +327,20 @@ impl MappedImage {
         for run in protection_runs(&ranges) {
             let start = run.start as usize;
             let end = run.end as usize;
-            let prot = vmprot_to_protection(VmProt::from_bits_truncate(run.bits));
+            let rights = VmProt::from_bits_truncate(run.bits);
+            if rights.contains(VmProt::EXECUTE | VmProt::WRITE) {
+                return Err(ExecError::MprotectFailed {
+                    segment: format!("pages {start:#x}..{end:#x}"),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "writable and executable regions share a host page",
+                    ),
+                });
+            }
+            if executable_only && !rights.contains(VmProt::EXECUTE) {
+                continue;
+            }
+            let prot = vmprot_to_protection(rights);
             self.mapper
                 .protect(start as *mut u8, end - start, prot)
                 .map_err(|e| ExecError::MprotectFailed {
