@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use macho_exec::{normalize_install_name, ImageRegistry};
-use macho_parse::{parse, ParsedMachO};
+use macho_parse::{parse_auto_with_slice, ParsedMachO};
+use macho_types::CpuType;
 use platform_core::fs::FilesystemProvider;
 use runtime_diagnostics::DiagEvent;
 
@@ -168,20 +169,23 @@ fn load_dependencies_from_root(
 
         // Parse to discover sub-dependencies before loading
         let parse_start = Instant::now();
-        let sub_parsed = match parse(&dylib_data) {
-            Ok(p) => p,
-            Err(e) => {
-                stats.parse_time += parse_start.elapsed();
-                stats.parse_failures += 1;
-                log::warn!("Failed to parse {install_name}: {e}");
-                runtime_diagnostics::emit(DiagEvent::ResourceFailed {
-                    kind: "dylib".into(),
-                    name: install_name.clone(),
-                    reason: format!("parse error: {e}"),
-                });
-                continue;
-            }
-        };
+        // Match the guest image, which may be running under interpretation.
+        // All segment and fixup offsets are relative to the selected slice.
+        let (sub_parsed, selected) =
+            match parse_auto_with_slice(&dylib_data, root_parsed.header.cpu_type) {
+                Ok(p) => p,
+                Err(e) => {
+                    stats.parse_time += parse_start.elapsed();
+                    stats.parse_failures += 1;
+                    log::warn!("Failed to parse {install_name}: {e}");
+                    runtime_diagnostics::emit(DiagEvent::ResourceFailed {
+                        kind: "dylib".into(),
+                        name: install_name.clone(),
+                        reason: format!("parse error: {e}"),
+                    });
+                    continue;
+                }
+            };
         stats.parse_time += parse_start.elapsed();
 
         // Every locally loaded image must pass the same admission evaluator as
@@ -191,7 +195,7 @@ fn load_dependencies_from_root(
         // A normalized install name is an alias, not an identity. Resolve and
         // inspect the actual file before reusing an existing registry entry.
         let already_loaded = if let Some(existing) = registry.get(&install_name) {
-            if existing.data.as_ref() != dylib_data.as_slice() {
+            if existing.data.as_ref() != selected {
                 return Err(RuntimeError::SecurityDenied {
                     reasons: vec![format!(
                         "install-name collision for {install_name}: {} resolves to different bytes than the already mapped image",
@@ -234,7 +238,7 @@ fn load_dependencies_from_root(
         }
 
         let load_start = Instant::now();
-        match registry.load_preparsed(&install_name, Arc::new(sub_parsed), Arc::from(dylib_data)) {
+        match registry.load_preparsed(&install_name, Arc::new(sub_parsed), Arc::from(selected)) {
             Ok(_) => {
                 stats.registry_load_time += load_start.elapsed();
                 stats.images_loaded += 1;
@@ -330,6 +334,7 @@ pub(crate) fn resolve_dylib_path(
 /// Missing/malformed images, system providers, and install-name alias identity
 /// still follow the legacy loader behavior; this is not a complete trust boundary.
 pub(crate) fn load_insert_libraries(
+    cpu: CpuType,
     paths: &[std::path::PathBuf],
     registry: &mut ImageRegistry,
     binary_dir: &Path,
@@ -351,7 +356,7 @@ pub(crate) fn load_insert_libraries(
                 continue;
             }
         };
-        let parsed = match parse(&data) {
+        let (parsed, selected) = match parse_auto_with_slice(&data, cpu) {
             Ok(p) => p,
             Err(e) => {
                 log::warn!(
@@ -365,7 +370,7 @@ pub(crate) fn load_insert_libraries(
         crate::security::evaluate_security(&parsed, path, config)?;
         let parsed = Arc::new(parsed);
         if let Some(existing) = registry.get(&install_name) {
-            if existing.data.as_ref() != data.as_slice() {
+            if existing.data.as_ref() != selected {
                 return Err(RuntimeError::SecurityDenied {
                     reasons: vec![format!(
                         "insert-library install-name collision for {install_name}: {} resolves to different bytes than the already mapped image",
@@ -378,7 +383,7 @@ pub(crate) fn load_insert_libraries(
             roots.push((parsed, loader_dir));
             continue;
         }
-        match registry.load_preparsed(&install_name, parsed.clone(), Arc::from(data)) {
+        match registry.load_preparsed(&install_name, parsed.clone(), Arc::from(selected)) {
             Ok(_) => {
                 log::info!("DYLD_INSERT_LIBRARIES: loaded {}", path.display());
                 loaded += 1;

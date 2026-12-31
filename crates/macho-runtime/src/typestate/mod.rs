@@ -34,7 +34,6 @@
 
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use macho_exec::{ImageRegistry, StubResolver};
 use macho_parse::ParsedMachO;
@@ -93,8 +92,6 @@ struct LoaderInner {
     security_report: Option<SecurityReport>,
     // Populated after map_images
     ctx: Option<RuntimeContext>,
-    #[allow(dead_code)]
-    host_symbols: Option<Arc<dyn platform_core::symbols::HostSymbolResolver>>,
     stub_resolver: Option<StubResolver>,
     registry: Option<ImageRegistry>,
     app_idx: usize,

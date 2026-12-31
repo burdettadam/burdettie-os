@@ -4,15 +4,13 @@ use std::path::Path;
 
 use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
-use macho_exec::{call_constructors, DataSymbolStore, ImageRegistry, StubResolver};
+use macho_exec::{call_constructors, DataSymbolStore, ImageRegistry};
 use macho_objc::extract_initializers;
 
 use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
-use crate::platform_adapters::{
-    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
-};
+use crate::platform_adapters::ProviderUnwindRegistry;
 use crate::resolver::CompositeResolver;
 use crate::tracer::{EventKind, RuntimeTracer};
 use crate::RuntimeResult;
@@ -131,31 +129,7 @@ pub(super) fn run_native(
     };
 
     // 5. Build composite resolver: shims → host fallback
-    let host_setup_start = Instant::now();
-    let host_symbols: std::sync::Arc<dyn platform_core::symbols::HostSymbolResolver> =
-        std::sync::Arc::new(ProviderHostSymbols::new(config.platform.clone()));
-
-    // Install host symbol resolver for objc-runtime exception bridge
-    objc_runtime::set_host_symbols(host_symbols.clone());
-
-    // Install platform allocator for objc-runtime object memory
-    objc_runtime::set_allocator(std::sync::Arc::new(ProviderAllocator::new(
-        config.platform.clone(),
-    )));
-
-    // Install platform threading for objc-runtime @synchronized
-    objc_runtime::set_threading(std::sync::Arc::new(ProviderThreading::new(
-        config.platform.clone(),
-    )));
-    tracer.record_perf_timing("map_images", "host_setup_us", host_setup_start.elapsed());
-
-    let stub_resolver_start = Instant::now();
-    let stub_resolver = StubResolver::new(host_symbols);
-    tracer.record_perf_timing(
-        "map_images",
-        "stub_resolver_setup_us",
-        stub_resolver_start.elapsed(),
-    );
+    let stub_resolver = crate::resolver::setup_host(config, &main.parsed, &tracer);
     let data_symbols = DataSymbolStore::global();
     let composite = CompositeResolver::new(&ctx.shim_table, data_symbols, Some(&stub_resolver));
 
@@ -204,6 +178,7 @@ pub(super) fn run_native(
     // 5.6. Load insert libraries first (before normal deps).
     if !insert_lib_paths.is_empty() {
         let insert_count = loader::load_insert_libraries(
+            main.parsed.header.cpu_type,
             &insert_lib_paths,
             &mut registry,
             binary_dir,

@@ -6,9 +6,77 @@
 //! via the always-active StubResolver.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 use libsystem_shims::ShimTable;
 use macho_exec::{DataSymbolStore, StubResolver, SymbolResolver};
+use macho_parse::ParsedMachO;
+use platform_core::symbols::HostSymbolResolver;
+
+use crate::platform_adapters::{ProviderAllocator, ProviderHostSymbols, ProviderThreading};
+use crate::{RuntimeConfig, RuntimeTracer};
+
+/// Install the same platform bridges before binding in all three pipelines.
+pub(crate) fn setup_host(
+    config: &RuntimeConfig,
+    main: &ParsedMachO,
+    tracer: &RuntimeTracer,
+) -> StubResolver {
+    let start = Instant::now();
+    let host: Arc<dyn HostSymbolResolver> =
+        Arc::new(ProviderHostSymbols::new(config.platform.clone()));
+    objc_runtime::set_host_symbols(host.clone());
+    objc_runtime::set_allocator(Arc::new(ProviderAllocator::new(config.platform.clone())));
+    objc_runtime::set_threading(Arc::new(ProviderThreading::new(config.platform.clone())));
+    tracer.record_perf_timing("map_images", "host_setup_us", start.elapsed());
+
+    let start = Instant::now();
+    let resolver = resolver_for_image(host, config, main);
+    tracer.record_perf_timing("map_images", "stub_resolver_setup_us", start.elapsed());
+    resolver
+}
+
+fn resolver_for_image(
+    host: Arc<dyn HostSymbolResolver>,
+    _config: &RuntimeConfig,
+    _main: &ParsedMachO,
+) -> StubResolver {
+    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+    if standalone(_config, _main) {
+        return StubResolver::deferred(host);
+    }
+    StubResolver::new(host)
+}
+
+/// Use the existing command metadata only as a scheduling hint. Missing or
+/// ambiguous tables and extra images keep eager initialization. Actual
+/// imports (including chained binds) always go through the normal resolver.
+#[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+fn standalone(config: &RuntimeConfig, main: &ParsedMachO) -> bool {
+    use macho_types::load_command::LoadCommandPayload;
+    if !main.dylibs.is_empty()
+        || !config.insert_libraries.is_empty()
+        || config
+            .env_overrides
+            .iter()
+            .any(|(k, _)| k == "DYLD_INSERT_LIBRARIES")
+    {
+        return false;
+    }
+    let mut tables = main
+        .commands
+        .iter()
+        .filter_map(|command| match &command.payload {
+            LoadCommandPayload::Dysymtab {
+                nundefsym,
+                nindirectsyms,
+                ..
+            } => Some((*nundefsym, *nindirectsyms)),
+            _ => None,
+        });
+    tables.next() == Some((0, 0)) && tables.next().is_none()
+}
 
 /// Pre-resolved symbol map from shared cache export tries.
 ///
@@ -81,13 +149,9 @@ impl<'a> CompositeResolver<'a> {
 
 impl SymbolResolver for CompositeResolver<'_> {
     fn resolve(&self, symbol_name: &str) -> Option<u64> {
-        // 1. Try shim table (exact match, then stripped)
-        if let Some(addr) = self.shim_table.resolve(symbol_name) {
-            log::trace!("resolved '{}' via shim table", symbol_name);
-            return Some(addr);
-        }
+        // resolve_stripped already tries the exact name first.
         if let Some(addr) = self.shim_table.resolve_stripped(symbol_name) {
-            log::trace!("resolved '{}' via shim table (stripped)", symbol_name);
+            log::trace!("resolved '{}' via shim table", symbol_name);
             return Some(addr);
         }
 
@@ -121,6 +185,45 @@ impl SymbolResolver for CompositeResolver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+    #[test]
+    fn defer_only_for_a_single_standalone_image() {
+        let header: Vec<_> = [0xfeedfacfu32, 0x01000007, 3, 2, 1, 80, 0, 0, 0xb, 80]
+            .into_iter()
+            .chain([0; 18])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut config = RuntimeConfig::permissive(std::path::Path::new("fixture"));
+        let mut image = macho_parse::parse(&header).unwrap();
+        assert!(standalone(&config, &image));
+        config.insert_libraries.push("extra.dylib".into());
+        assert!(!standalone(&config, &image));
+        config.insert_libraries.clear();
+        config
+            .env_overrides
+            .push(("DYLD_INSERT_LIBRARIES".into(), "extra.dylib".into()));
+        assert!(!standalone(&config, &image));
+        config.env_overrides.clear();
+        image.dylibs.push(macho_types::dylib::DylibRef {
+            name: "dependency".into(),
+            compatibility_version: 0,
+            current_version: 0,
+            timestamp: 0,
+        });
+        assert!(!standalone(&config, &image));
+        image.dylibs.clear();
+        for offset in [28, 60] {
+            // nundefsym and nindirectsyms in LC_DYSYMTAB
+            let mut bytes = header.clone();
+            bytes[32 + offset] = 1;
+            assert!(!standalone(&config, &macho_parse::parse(&bytes).unwrap()));
+        }
+        image.commands.push(image.commands[0].clone());
+        assert!(!standalone(&config, &image));
+        image.commands.clear();
+        assert!(!standalone(&config, &image));
+    }
 
     fn test_stub_resolver() -> StubResolver {
         #[cfg(target_os = "macos")]

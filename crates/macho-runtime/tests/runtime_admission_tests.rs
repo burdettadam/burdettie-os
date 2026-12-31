@@ -356,6 +356,62 @@ fn insert_library(config: &mut RuntimeConfig, path: &Path, via_environment: bool
 }
 
 #[test]
+fn universal_dependencies_follow_the_main_image_cpu_on_every_route() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let directory = FixtureDirectory::new();
+    let linked = directory.write("linked", 2, &["@loader_path/parent.dylib"]);
+    let standalone = directory.write("standalone", 2, &[]);
+    let parent = directory.0.join("parent.dylib");
+    let denied = directory.write("denied.dylib", 6, &[]);
+
+    // The first (x86-64) slice has no children. Only the ARM64 slice used
+    // by our generated main image reaches the denied leaf.
+    let mut fat: Vec<_> = [
+        0xcafe_babe,
+        2,
+        0x0100_0007,
+        3,
+        0x4000,
+        0x4000,
+        14,
+        0x0100_000c,
+        0,
+        0x8000,
+        0x4000,
+        14,
+    ]
+    .into_iter()
+    .flat_map(u32::to_be_bytes)
+    .collect();
+    fat.resize(0x4000, 0);
+    let mut intel = image(6, &[]);
+    intel[4..8].copy_from_slice(&0x0100_0007_u32.to_le_bytes());
+    intel[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    fat.extend(intel);
+    fat.extend(image(6, &["@loader_path/denied.dylib"]));
+    std::fs::write(&parent, fat).unwrap();
+
+    for route in ROUTES {
+        for (main, insertion) in [
+            (&linked, None),
+            (&standalone, Some(false)),
+            (&standalone, Some(true)),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut config = config_for(main, &denied, &seen);
+            if let Some(via_environment) = insertion {
+                insert_library(&mut config, &parent, via_environment);
+            }
+            assert_denied(route, route.load(main, config));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![main.clone(), parent.clone(), denied.clone()]
+            );
+        }
+    }
+}
+
+#[test]
 fn every_route_rejects_an_inserted_librarys_direct_dependency() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let directory = FixtureDirectory::new();

@@ -1,7 +1,7 @@
 //! StubResolver: maps known-safe symbols to host process addresses.
 
 use platform_core::symbols::HostSymbolResolver;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 
 /// Trait for resolving symbol names to in-process addresses.
 pub trait SymbolResolver {
@@ -14,6 +14,10 @@ pub trait SymbolResolver {
 /// side effects during lab execution.
 pub struct StubResolver {
     host: Arc<dyn HostSymbolResolver>,
+    handles: OnceLock<HostHandles>,
+}
+
+struct HostHandles {
     handle: *mut (),
     /// Separate handle for Apple-ABI libc++ (loaded with RTLD_LOCAL).
     /// C++ symbols are resolved from this first to match macOS ABI.
@@ -21,8 +25,8 @@ pub struct StubResolver {
     cxx_handle: Option<*mut ()>,
 }
 
-// StubResolver's handle is an opaque RTLD_DEFAULT / dlopen handle.
-// It is read-only and valid for the process lifetime.
+// OnceLock publishes the opaque RTLD_DEFAULT and dlopen handles together.
+// They are read-only after publication and valid for the process lifetime.
 unsafe impl Send for StubResolver {}
 unsafe impl Sync for StubResolver {}
 
@@ -33,13 +37,6 @@ struct PreloadState {
 impl PreloadState {
     const fn new() -> Self {
         Self { once: Once::new() }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
-    fn preload_for_symbol(&self, host: &dyn HostSymbolResolver, symbol: &str) {
-        if symbol.starts_with("archive_") {
-            self.preload(host, &[LINUX_LIBARCHIVE]);
-        }
     }
 
     fn preload(&self, host: &dyn HostSymbolResolver, libraries: &[&str]) {
@@ -54,9 +51,6 @@ impl PreloadState {
         });
     }
 }
-
-#[cfg(target_os = "linux")]
-const LINUX_LIBARCHIVE: &str = "libarchive.so.13";
 
 static PRELOAD_STATE: PreloadState = PreloadState::new();
 
@@ -136,8 +130,7 @@ impl StubResolver {
         "libbz2.so.1.0",
         "liblzma.so.5",
         "libz.so.1",
-        #[cfg(not(feature = "defer-libarchive"))]
-        LINUX_LIBARCHIVE,
+        "libarchive.so.13",
         // LibreSSL 3.3.6 — ABI-matching the macOS /usr/bin/openssl binary.
         // Built natively in Docker; see Dockerfile.burdettie libressl-builder stage.
         "/opt/libressl/lib/libcrypto.so",
@@ -156,12 +149,34 @@ impl StubResolver {
     const APPLE_ABI_LIBCXX_PATH: &str = "/opt/apple-libcxx/libc++.so.1.0";
 
     pub fn new(host: Arc<dyn HostSymbolResolver>) -> Self {
+        Self {
+            handles: OnceLock::from(Self::open_handles(host.as_ref())),
+            host,
+        }
+    }
+
+    /// For standalone Linux images with no expected host imports. A late
+    /// lookup still initializes exactly the same ordered set before binding.
+    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
+    pub fn deferred(host: Arc<dyn HostSymbolResolver>) -> Self {
+        Self {
+            host,
+            handles: OnceLock::new(),
+        }
+    }
+
+    fn handles(&self) -> &HostHandles {
+        self.handles
+            .get_or_init(|| Self::open_handles(self.host.as_ref()))
+    }
+
+    fn open_handles(host: &dyn HostSymbolResolver) -> HostHandles {
         // Preload host libraries once per process so RTLD_DEFAULT can see them
         // without paying repeated dlopen/dyld setup cost on every loader run.
         #[cfg(target_os = "macos")]
-        PRELOAD_STATE.preload(host.as_ref(), Self::PRELOAD_LIBRARIES);
+        PRELOAD_STATE.preload(host, Self::PRELOAD_LIBRARIES);
         #[cfg(target_os = "linux")]
-        PRELOAD_STATE.preload(host.as_ref(), Self::LINUX_PRELOAD_LIBRARIES);
+        PRELOAD_STATE.preload(host, Self::LINUX_PRELOAD_LIBRARIES);
         let handle = host.default_handle();
 
         // On Linux, try to open the Apple-ABI libc++ for C++ symbol resolution.
@@ -192,8 +207,7 @@ impl StubResolver {
             h
         };
 
-        Self {
-            host,
+        HostHandles {
             handle,
             #[cfg(target_os = "linux")]
             cxx_handle,
@@ -231,11 +245,16 @@ impl StubResolver {
             return None;
         }
 
+        // Defer the ordered group as a unit. libarchive can bring in libacl
+        // and other dependencies, so moving only its open changes precedence.
+        // A denied symbol must never trigger deferred host initialization.
+        let handles = self.handles();
+
         // On Linux, try the Apple-ABI libc++ first for std::string symbols.
         // Only redirect basic_string-related symbols to avoid RTTI/type_info
         // conflicts that cause std::bad_cast when two libc++ instances coexist.
         #[cfg(target_os = "linux")]
-        if let Some(cxx_h) = self.cxx_handle {
+        if let Some(cxx_h) = handles.cxx_handle {
             if Self::is_apple_cxx_symbol(c_name) {
                 if let Some(ptr) = self.host.resolve_in(cxx_h, c_name) {
                     return Some(ptr as u64);
@@ -243,13 +262,7 @@ impl StubResolver {
             }
         }
 
-        // Only a permitted, normalized lookup can trigger the optional open.
-        #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
-        {
-            static ARCHIVE: PreloadState = PreloadState::new();
-            ARCHIVE.preload_for_symbol(self.host.as_ref(), c_name);
-        }
-        let addr = self.host.resolve_in(self.handle, c_name);
+        let addr = self.host.resolve_in(handles.handle, c_name);
         match addr {
             Some(ptr) => Some(ptr as u64),
             None => {
@@ -1379,10 +1392,12 @@ mod tests {
     fn recording_resolver(host: Arc<RecordingHostResolver>) -> StubResolver {
         // Do not consume the process-global preload Once with a fake host.
         StubResolver {
-            handle: host.default_handle(),
+            handles: OnceLock::from(HostHandles {
+                handle: host.default_handle(),
+                #[cfg(target_os = "linux")]
+                cxx_handle: None,
+            }),
             host,
-            #[cfg(target_os = "linux")]
-            cxx_handle: None,
         }
     }
 
@@ -1505,36 +1520,21 @@ mod tests {
     }
 
     #[test]
-    fn preload_state_only_opens_libraries_once() {
-        let preload_state = PreloadState::new();
-        let host = CountingHostResolver::default();
-        let libraries = ["/tmp/libA.dylib", "/tmp/libB.dylib", "/tmp/libC.dylib"];
-
-        preload_state.preload(&host, &libraries);
-        preload_state.preload(&host, &libraries);
-
-        assert_eq!(host.open_library_calls(), libraries.len());
-    }
-
-    #[cfg(all(target_os = "linux", feature = "defer-libarchive"))]
-    #[test]
-    fn archive_open_waits_for_first_use_and_is_attempted_once() {
-        assert!(!StubResolver::LINUX_PRELOAD_LIBRARIES.contains(&LINUX_LIBARCHIVE));
+    fn concurrent_preloads_attempt_each_library_once_even_if_missing() {
+        let libraries = ["libA", "libB", "libC"];
         for missing in [false, true] {
             let state = PreloadState::new();
             let host = CountingHostResolver {
                 missing,
                 ..Default::default()
             };
-            state.preload_for_symbol(&host, "printf");
-            assert_eq!(host.open_library_calls(), 0);
             std::thread::scope(|scope| {
                 for _ in 0..8 {
-                    scope.spawn(|| state.preload_for_symbol(&host, "archive_version_number"));
+                    scope.spawn(|| state.preload(&host, &libraries));
                 }
             });
-            state.preload_for_symbol(&host, "archive_read_new");
-            assert_eq!(host.open_library_calls(), 1);
+            state.preload(&host, &libraries);
+            assert_eq!(host.open_library_calls(), libraries.len());
         }
     }
 

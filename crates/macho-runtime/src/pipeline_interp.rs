@@ -4,14 +4,12 @@ use std::path::Path;
 
 use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
-use macho_exec::{DataSymbolStore, ImageRegistry, StubResolver};
+use macho_exec::{DataSymbolStore, ImageRegistry};
 
 use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
-use crate::platform_adapters::{
-    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
-};
+use crate::platform_adapters::ProviderUnwindRegistry;
 use crate::resolver::CompositeResolver;
 use crate::tracer::RuntimeTracer;
 use crate::RuntimeResult;
@@ -42,18 +40,8 @@ pub(super) fn run_interpreted(
     let ctx = RuntimeContext::new(&shim_config, &config.shim_set);
 
     // 5. Build composite resolver
-    let host_symbols: std::sync::Arc<dyn platform_core::symbols::HostSymbolResolver> =
-        std::sync::Arc::new(ProviderHostSymbols::new(config.platform.clone()));
-
-    objc_runtime::set_host_symbols(host_symbols.clone());
-    objc_runtime::set_allocator(std::sync::Arc::new(ProviderAllocator::new(
-        config.platform.clone(),
-    )));
-    objc_runtime::set_threading(std::sync::Arc::new(ProviderThreading::new(
-        config.platform.clone(),
-    )));
-
-    let stub_resolver = StubResolver::new(host_symbols);
+    let tracer = RuntimeTracer::disabled();
+    let stub_resolver = crate::resolver::setup_host(config, &main.parsed, &tracer);
     let data_symbols = DataSymbolStore::global();
     let composite = CompositeResolver::new(&ctx.shim_table, data_symbols, Some(&stub_resolver));
 
@@ -92,6 +80,7 @@ pub(super) fn run_interpreted(
     };
     if !insert_paths.is_empty() {
         let count = loader::load_insert_libraries(
+            main.parsed.header.cpu_type,
             &insert_paths,
             &mut registry,
             binary_dir,
@@ -122,8 +111,7 @@ pub(super) fn run_interpreted(
 
     // 7.5. ObjC registration (phases A–E, no event tracing on interpreted path)
     if config.shim_set.objc {
-        let _stats =
-            objc_setup::run_registration_pipeline(&registry, config, &RuntimeTracer::disabled());
+        let _stats = objc_setup::run_registration_pipeline(&registry, config, &tracer);
     }
 
     // 8. Protect segments

@@ -5,15 +5,13 @@ use std::time::Instant;
 
 use libsystem_shims::exit_registry::ExitRoute;
 use libsystem_shims::ShimConfig;
-use macho_exec::{DataSymbolStore, ImageRegistry, StubResolver};
+use macho_exec::{DataSymbolStore, ImageRegistry};
 
 use crate::config::RuntimeConfig;
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::parse_cache::load_main;
-use crate::platform_adapters::{
-    ProviderAllocator, ProviderHostSymbols, ProviderThreading, ProviderUnwindRegistry,
-};
+use crate::platform_adapters::ProviderUnwindRegistry;
 use crate::tracer::{EventKind, RuntimeTracer};
 use crate::{loader, security};
 
@@ -48,7 +46,6 @@ impl Loader<Parsed> {
                 main,
                 security_report: None,
                 ctx: None,
-                host_symbols: None,
                 stub_resolver: None,
                 registry: None,
                 app_idx: 0,
@@ -119,33 +116,9 @@ impl Loader<Checked> {
         );
 
         // Host symbol resolver
-        let host_setup_start = Instant::now();
-        let host_symbols: Arc<dyn platform_core::symbols::HostSymbolResolver> =
-            Arc::new(ProviderHostSymbols::new(inner.config.platform.clone()));
-
-        objc_runtime::set_host_symbols(host_symbols.clone());
-
-        objc_runtime::set_allocator(Arc::new(ProviderAllocator::new(
-            inner.config.platform.clone(),
-        )));
-        objc_runtime::set_threading(Arc::new(ProviderThreading::new(
-            inner.config.platform.clone(),
-        )));
-
-        let host_setup_time = host_setup_start.elapsed();
-        inner
-            .tracer
-            .record_perf_timing("map_images", "host_setup_us", host_setup_time);
-
-        let stub_resolver_start = Instant::now();
-        let stub_resolver = StubResolver::new(host_symbols.clone());
-        // Ensure DataSymbolStore singleton is initialized (one-time cost).
+        let stub_resolver =
+            crate::resolver::setup_host(&inner.config, &inner.main.parsed, &inner.tracer);
         let _ = DataSymbolStore::global();
-        inner.tracer.record_perf_timing(
-            "map_images",
-            "stub_resolver_setup_us",
-            stub_resolver_start.elapsed(),
-        );
 
         // Create ImageRegistry and load all images
         let unwind_registry: Arc<dyn platform_core::unwind::UnwindRegistry> =
@@ -182,6 +155,7 @@ impl Loader<Checked> {
         }
         if !insert_paths.is_empty() {
             let count = loader::load_insert_libraries(
+                inner.main.parsed.header.cpu_type,
                 &insert_paths,
                 &mut registry,
                 binary_dir,
@@ -240,7 +214,6 @@ impl Loader<Checked> {
         log::info!("Loaded {} images (including main)", registry.images().len());
 
         inner.ctx = Some(ctx);
-        inner.host_symbols = Some(host_symbols);
         inner.stub_resolver = Some(stub_resolver);
         inner.registry = Some(registry);
         inner.app_idx = app_idx;
