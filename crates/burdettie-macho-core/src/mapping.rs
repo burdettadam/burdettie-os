@@ -126,19 +126,48 @@ pub struct Run {
 /// Union overlapping permissions and coalesce adjacent equal runs. Advance
 /// between segment boundaries, without allocating a record per virtual page.
 pub fn protection_runs(ranges: &[Run]) -> impl Iterator<Item = Run> + '_ {
-    let mut next = ranges.iter().map(|r| r.start).min();
+    // Load commands usually arrive in VM address order. Avoid rescanning
+    // expired prefixes and stop at the first future start on that path.
+    // Unordered inputs retain the general sweep; no ordering is required.
+    let ordered = ranges.len() >= 8 && ranges.windows(2).all(|w| w[0].start <= w[1].start);
+    let mut first = 0;
+    let mut next = if ordered {
+        ranges.first().map(|r| r.start)
+    } else {
+        ranges.iter().map(|r| r.start).min()
+    };
     let mut current: Option<Run> = None;
     core::iter::from_fn(move || {
         while let Some(start) = next {
             let mut bits = None;
             next = None;
-            for r in ranges {
-                if r.start <= start && start < r.end {
-                    bits = Some(bits.unwrap_or(0) | r.bits);
+            if ordered {
+                while first < ranges.len() && ranges[first].end <= start {
+                    first += 1;
                 }
-                for bound in [r.start, r.end] {
-                    if bound > start && next.is_none_or(|n| bound < n) {
-                        next = Some(bound)
+                for r in &ranges[first..] {
+                    if r.start > start {
+                        if next.is_none_or(|n| r.start < n) {
+                            next = Some(r.start);
+                        }
+                        break;
+                    }
+                    if start < r.end {
+                        bits = Some(bits.unwrap_or(0) | r.bits);
+                        if next.is_none_or(|n| r.end < n) {
+                            next = Some(r.end);
+                        }
+                    }
+                }
+            } else {
+                for r in ranges {
+                    if r.start <= start && start < r.end {
+                        bits = Some(bits.unwrap_or(0) | r.bits);
+                    }
+                    for bound in [r.start, r.end] {
+                        if bound > start && next.is_none_or(|n| bound < n) {
+                            next = Some(bound);
+                        }
                     }
                 }
             }
