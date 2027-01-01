@@ -40,3 +40,34 @@ analysis where required. No new dependencies or automatic CI jobs.
 
 All fixtures are generated from public Mach-O format definitions; no
 private Apple code or binaries are needed.
+
+## Ordered protection-range optimization
+
+Local Linux x86-64 container (AMD EPYC 9V74, CPU affinity 3, Rust 1.95.0,
+object 0.41.1, memchr 2.8.0, standalone core release profile). Both versions
+used the same example and exact FFI dependency versions; source was copied
+from the checkout outside the large workspace to avoid unrelated dependencies.
+Baseline: `ae2fa5a8bd63cf1e6b05e126042b2d2a3069a3cb`. Candidate: this
+ordered interval-sweep change. Three alternating ABBA/BAAB blocks, 20,000
+operations per sample and four samples per executable invocation (24 per
+variant). Wall-clock timing; no hardware counters.
+
+| Workload | Baseline median (ns/op) | Candidate median (ns/op) | Speedup |
+| --- | ---: | ---: | ---: |
+| protection_2 | 21.99 | 20.44 | 1.08x |
+| protection_16 | 675.73 | 183.15 | 3.69x |
+| protection_64 | 11866.42 | 773.77 | 15.34x |
+
+This demonstrates a synthetic ordered-range scaling improvement, not an
+end-to-end application speedup. Unordered input uses the original general
+sweep; no allocation, new dependency or FFI change. The 8-range threshold
+keeps the small-input scan. Overlap-heavy inputs can still require many
+comparisons. The new deterministic page-model test checks ordered and
+unsorted ranges with gaps, nesting, zero masks, invalid/empty ranges and
+maximum end addresses. All 15 core tests, 3 FFI tests and 15 Darling paired
+host tests passed. Host-loader timings were noisy across series, so a
+whole-loader improvement is not established. Native guest qualification
+remains required.
+
+Provenance: existing project source and synthetic interval fixtures; no
+private Apple code or binaries used.

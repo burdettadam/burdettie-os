@@ -93,3 +93,51 @@ fn interval_sweep_matches_a_page_model() {
         1
     );
 }
+
+#[test]
+fn large_ordered_and_unordered_ranges_match_page_model() {
+    // Include gaps, zero masks, reversed and empty ranges, identical starts,
+    // and nested/long-lived ranges; no input ordering is required.
+    for seed in 0..32 {
+        let mut input: Vec<_> = (0..64)
+            .map(|i| {
+                let start = (i * 7 + seed * 3) % 48;
+                let end = (i * 11 + seed * 5) % 64;
+                Run {
+                    start,
+                    end,
+                    bits: if i % 7 == 0 { 0 } else { 1 << (i % 32) },
+                }
+            })
+            .collect();
+        for ordered in [false, true] {
+            if ordered {
+                input.sort_by_key(|r| r.start);
+            }
+            let output: Vec<_> = protection_runs(&input).collect();
+            for page in 0..64 {
+                let contains = |r: &&Run| r.start <= page && page < r.end;
+                let expected = input
+                    .iter()
+                    .filter(contains)
+                    .map(|r| r.bits)
+                    .reduce(|a, b| a | b);
+                assert_eq!(
+                    output.iter().find(contains).map(|r| r.bits),
+                    expected,
+                    "seed={seed} ordered={ordered} page={page}"
+                );
+            }
+            assert!(output.iter().all(|r| r.start < r.end));
+            assert!(output.windows(2).all(
+                |w| w[0].end < w[1].start || (w[0].end == w[1].start && w[0].bits != w[1].bits)
+            ));
+        }
+    }
+    let input = [Run {
+        start: u64::MAX - 1,
+        end: u64::MAX,
+        bits: 0,
+    }; 64];
+    assert_eq!(protection_runs(&input).collect::<Vec<_>>(), vec![input[0]]);
+}
