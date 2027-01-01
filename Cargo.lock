@@ -3475,7 +3475,6 @@ dependencies = [
 name = "platform-unix"
 version = "0.1.0"
 dependencies = [
- "log",
  "platform-core",
  "rustix 1.1.6",
 ]

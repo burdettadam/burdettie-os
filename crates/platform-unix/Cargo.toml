@@ -12,7 +12,6 @@ rustix = { version = "=1.1.6", features = ["mm", "param"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
-log = { workspace = true }
 
 [lints]
 workspace = true

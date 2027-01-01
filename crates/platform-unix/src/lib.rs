@@ -32,19 +32,9 @@ impl MemoryMapper for UnixMemoryMapper {
 
     #[cfg(target_os = "linux")]
     fn map_image_pages(&self, size: usize) -> Result<*mut u8, PalError> {
-        use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
-        // Retain the existing Linux backing/fallback policy during migration.
-        let fd = match memfd_create("macho-image", MemfdFlags::CLOEXEC) {
-            Ok(fd) => fd,
-            Err(_) => {
-                log::debug!("memfd_create unavailable, falling back to anonymous mapping");
-                return self.map_anonymous(size);
-            }
+        let Some(fd) = image_backing(size)? else {
+            return self.map_anonymous(size);
         };
-        let length =
-            u64::try_from(size).map_err(|_| PalError::Memory("memfd length exceeds u64".into()))?;
-        ftruncate(&fd, length)
-            .map_err(|err| PalError::Memory(format!("ftruncate (memfd) failed: {err}")))?;
         // SAFETY: the private descriptor is sized above and null requests a
         // fresh mapping. OwnedFd closes on every return path.
         let ptr = unsafe {
@@ -58,8 +48,6 @@ impl MemoryMapper for UnixMemoryMapper {
             )
         }
         .map_err(|err| PalError::Memory(format!("mmap (memfd) failed for {size} bytes: {err}")))?;
-        // Preserve existing behavior here; seal policy is a separate patch.
-        let _ = fcntl_add_seals(&fd, SealFlags::SHRINK);
         Ok(ptr.cast())
     }
 
@@ -78,6 +66,31 @@ impl MemoryMapper for UnixMemoryMapper {
         unsafe { mm::munmap(addr.cast(), size) }
             .map_err(|err| PalError::Memory(format!("munmap failed: {err}")))
     }
+}
+
+/// Create a fixed-size backing object before exposing any mapping.
+#[cfg(target_os = "linux")]
+fn image_backing(size: usize) -> Result<Option<rustix::fd::OwnedFd>, PalError> {
+    use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
+    use rustix::io::Errno;
+
+    let fd = match memfd_create(
+        "macho-image",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    ) {
+        Ok(fd) => fd,
+        // Only an unavailable kernel interface warrants the legacy fallback.
+        Err(Errno::NOSYS) => return Ok(None),
+        Err(err) => return Err(PalError::Memory(format!("memfd_create failed: {err}"))),
+    };
+    let length =
+        u64::try_from(size).map_err(|_| PalError::Memory("memfd length exceeds u64".into()))?;
+    ftruncate(&fd, length)
+        .map_err(|err| PalError::Memory(format!("ftruncate (memfd) failed: {err}")))?;
+    // Keep the length fixed while allowing the existing writable mapping.
+    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)
+        .map_err(|err| PalError::Memory(format!("sealing image backing failed: {err}")))?;
+    Ok(Some(fd))
 }
 
 #[cfg(test)]
@@ -124,6 +137,20 @@ mod tests {
     #[test]
     fn image_pages_and_subrange_protection() {
         check_mapping(|n| UnixMemoryMapper.map_image_pages(n));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_backing_length_is_fixed() {
+        use rustix::fs::{fcntl_get_seals, ftruncate, SealFlags};
+        let page = UnixMemoryMapper.page_size();
+        let Some(fd) = image_backing(page).unwrap() else {
+            return; // Legacy kernels without memfd are supported.
+        };
+        let seals = fcntl_get_seals(&fd).unwrap();
+        assert!(seals.contains(SealFlags::SHRINK | SealFlags::GROW));
+        assert!(ftruncate(&fd, 0).is_err());
+        assert!(ftruncate(&fd, u64::try_from(page * 2).unwrap()).is_err());
     }
 
     #[test]
