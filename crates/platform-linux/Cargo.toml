@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 gimli = { version = "0.32.3", default-features = false, features = ["read"] }
 platform-core = { path = "../platform-core" }
+platform-unix = { workspace = true }
 macho-exec    = { path = "../macho-exec" }
 log           = { workspace = true }
 libc          = { workspace = true }

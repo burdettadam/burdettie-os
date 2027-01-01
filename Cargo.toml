@@ -20,6 +20,7 @@ members = [
     "crates/cf-lite",
     "crates/macho-runtime",
     "crates/platform-core",
+    "crates/platform-unix",
     "crates/platform-darwin-host",
     "crates/platform-linux",
     "crates/runtime-demo",
@@ -88,6 +89,7 @@ objc-runtime   = { path = "crates/objc-runtime" }
 cf-lite         = { path = "crates/cf-lite" }
 macho-runtime  = { path = "crates/macho-runtime" }
 platform-core  = { path = "crates/platform-core" }
+platform-unix  = { path = "crates/platform-unix" }
 platform-darwin-host = { path = "crates/platform-darwin-host" }
 platform-linux       = { path = "crates/platform-linux" }
 runtime-demo   = { path = "crates/runtime-demo" }

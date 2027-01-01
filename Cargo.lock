@@ -3454,6 +3454,7 @@ dependencies = [
  "libc",
  "log",
  "platform-core",
+ "platform-unix",
  "sha2",
 ]
 
@@ -3466,7 +3467,17 @@ dependencies = [
  "log",
  "macho-exec",
  "platform-core",
+ "platform-unix",
  "sha2",
+]
+
+[[package]]
+name = "platform-unix"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "platform-core",
+ "rustix 1.1.6",
 ]
 
 [[package]]

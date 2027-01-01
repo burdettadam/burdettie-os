@@ -1,0 +1,18 @@
+[package]
+name         = "platform-unix"
+description  = "Shared Unix host memory mapping for platform-core"
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+rust-version.workspace = true
+
+[dependencies]
+platform-core = { workspace = true }
+rustix = { version = "=1.1.6", features = ["mm", "param"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+log = { workspace = true }
+
+[lints]
+workspace = true
