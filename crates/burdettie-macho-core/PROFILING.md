@@ -31,12 +31,13 @@ from the adapter static archive flags. Use the Darling paired host
 collector for ABI/loader comparisons and the existing private guest
 qualification for end-to-end measurements.
 
-Priority after the first measured baseline: scale protection interval
-processing, command traversal/validation and universal record scanning.
-Only optimize measured hotspots, do not remove error checking or use a
-different loader policy. Extend the existing `perf-bench` runtime harness
-for broader parser/resolver/mapping/Objective-C/initialization phase
-analysis where required. No new dependencies or automatic CI jobs.
+Priority: pause new optimization until the [memory reuse decision](../../docs/research/2026-12-31-macho-memory-reuse.md)
+is qualified. First remove duplicated host mapping code with rustix and
+evaluate allocation-free interval composition. Retain the current measured
+optimization as a profiling-branch comparison, not a merge requirement.
+Then optimize only measured hotspots in surviving code, without changing
+loader policy or removing validation. Extend existing `perf-bench` and
+paired host/guest workloads where needed. No paid runners or new automatic CI jobs.
 
 All fixtures are generated from public Mach-O format definitions; no
 private Apple code or binaries are needed.
