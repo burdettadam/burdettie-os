@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, chore/public-portfolio-prep]
+    branches: [main, chore/public-portfolio-prep, work/macho-memory-reuse-qualification-20270101]
   pull_request:
     branches: [main, milestone/m1-platform-security-contracts]
 
