@@ -39,3 +39,46 @@ not included. The prior architecture decision is recorded on
 
 Provenance: existing project source, published open-source crate APIs and
 synthetic local tests; no private Apple code or binaries.
+
+
+## Follow-up qualification (2027-01-01)
+
+Tested candidate `945396a74b940e28a800018e751fd6561048566f` against
+the unchanged architecture base `e52532b75cc39f544f00fbca2499743da39c8f6e`.
+Full workspace dependency resolution succeeded using Rust 1.93.0 and
+`--locked`. All 523 external package entries (including versions,
+checksums, and dependency edges) are identical between base and candidate.
+
+- Linux x86-64: 187/187 tests in platform-core, platform-unix, platform-linux,
+  macho-exec and the reader core completed successfully with source-built
+  fixtures. Rebuilt simple CLI, constructor and return42 as universal
+  x86-64/ARM64 fixtures and the three-image dylib chain as x86-64 using
+  Zig 0.15.2 and rust-lld. Other native fixture-dependent tests may still
+  return early when their inputs are unavailable. Unwind, mapping, native
+  entry, interpreter and registry tests exercised the generated inputs.
+- Cross-target Cargo check, all targets of the host PAL crates including
+  tests: macOS ARM64, macOS x86-64 and Linux ARM64 all passed.
+  Cross-target checking does not establish native execution.
+- Existing `scripts/qualify_macho_reader.sh`: 50 passing Rust tests
+  (some overlap with the first group), and independently linked C ABI
+  probe passed using the standalone locked release archive.
+- `macho-runtime --test archive_roundtrip --no-default-features`, eager
+  and `defer-libarchive` builds: both source-built native tests passed,
+  including repeated loading and archive round trips. Debug test profile.
+- Darling `work/upstream-sync-20261229` at `3cbc33739fd7583dfb35e1d759a0cebb1e2ba9d3`,
+  matching server `8c144e6cef95b11877d531a5973c6901b4e17b23`: paired
+  C/Rust host CTest 15/15 passed with the candidate's unchanged FFI.
+  No new full private guest installation or VM was available; no guest
+  boot qualification or timing claimed.
+- Existing [CI run #97](https://github.com/burdettadam/burdettie-os/actions/runs/53112673028)
+  on an isolated qualification branch with only the existing CI push
+  trigger extended to that branch: native macOS ARM64 full workspace build,
+  quickstart fixture inspection and execution passed, fixture build and
+  Linux Docker development build passed. Remaining jobs were still
+  running at this checkpoint; one existing dependency-check gate failed.
+  No package version changes from this candidate. Do not treat the
+  workflow as fully green or bypass unrelated required gates.
+
+No paid runners, additional CI jobs, production changes, or runtime
+optimization were introduced in this follow-up. The qualification-only
+workflow trigger is not part of the candidate and must not be merged.
