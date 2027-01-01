@@ -120,6 +120,11 @@ mod tests {
         // SAFETY: only the first page has been made read-only.
         let second = unsafe { ptr.add(page) };
         mapper.protect(second, page, Protection::NONE).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_linux_permissions(ptr, "r--");
+            assert_linux_permissions(second, "---");
+        }
         assert_eq!(unsafe { ptr.read() }, 17);
         mapper
             .protect(second, page, Protection::READ_WRITE)
@@ -127,6 +132,27 @@ mod tests {
         assert_eq!(unsafe { second.read() }, 23);
         unsafe { second.write(29) };
         mapper.unmap(ptr, page * 2).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_linux_permissions(ptr: *mut u8, expected: &str) {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let address = ptr.addr();
+        assert!(maps.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let Some((start, end)) = fields.next().and_then(|s| s.split_once('-')) else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            ) else {
+                return false;
+            };
+            start <= address
+                && address < end
+                && fields.next().is_some_and(|p| p.starts_with(expected))
+        }));
     }
 
     #[test]
